@@ -153,6 +153,10 @@ activemq-data/
 .env
 .envrc
 .venv
+runs/
+dev_data/
+*.tar
+*.tar.gz
 env/
 venv/
 ENV/

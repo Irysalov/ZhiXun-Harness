@@ -1,0 +1,10 @@
+{
+  "task_id": "B",
+  "package": "cpu-b-rul-20261110-v1",
+  "task": "regression",
+  "feature_count": 34,
+  "unit": "minutes",
+  "metric": "rmse",
+  "classes": [],
+  "checkpoint_sha256": "sha256:c7d819fcee9d25459c583b5ffdb35593d4a47b524ed152d0226bf81a283314b4"
+}

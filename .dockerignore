@@ -1,0 +1,14 @@
+.git
+.venv
+runs
+dev_data
+_research
+_datasets
+*.tar
+*.tar.gz
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+build
+dist

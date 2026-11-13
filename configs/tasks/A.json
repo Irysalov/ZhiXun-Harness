@@ -1,0 +1,10 @@
+{
+  "task_id": "A",
+  "package": "cpu-a-guide-20261110-v1",
+  "task": "classification",
+  "feature_count": 128,
+  "unit": "class",
+  "metric": "macro_f1",
+  "classes": ["Ethanol", "Ethylene", "Ammonia", "Acetaldehyde", "Acetone", "Toluene"],
+  "checkpoint_sha256": "sha256:fd1e08b2aad08b2e9754f9b2dfdc029481c0da7ecdedca0abb0ec6fcc818c757"
+}

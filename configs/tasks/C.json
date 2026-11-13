@@ -1,0 +1,10 @@
+{
+  "task_id": "C",
+  "package": "cpu-c-guide-20261110-v1",
+  "task": "regression",
+  "feature_count": 24,
+  "unit": "cycles",
+  "metric": "rmse",
+  "classes": [],
+  "checkpoint_sha256": "sha256:98ec6e30e38aee56ca15b7d624a8f412226d46fe97b170667a567601c700bc4e"
+}
