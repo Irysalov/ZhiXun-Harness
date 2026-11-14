@@ -1,5 +1,7 @@
 """在未参与候选训练和筛选的 gate 集上比较父模型与候选模型。"""
 
+from collections import defaultdict
+
 from zhixun_harness.analysis.metrics import calculate
 from zhixun_harness.data.audit import group_key
 
@@ -29,6 +31,25 @@ def decide(spec, gate_rows, parent_outputs, candidate_outputs, report, resource_
         gain = (parent_value - candidate_value) / max(parent_value, 1e-12)
         accepted = gain >= 0.001
         threshold = "relative RMSE reduction >= 0.001 (provisional)"
-    return {"accepted": accepted, "reason": "provisional performance gate passed" if accepted else "insufficient independent gain",
+    grouped = defaultdict(list)
+    for index, row in enumerate(gate_rows):
+        grouped[group_key(row, spec["task_id"])].append(index)
+    group_results = {}
+    worst_group_ok = True
+    for group, indices in grouped.items():
+        subset = [gate_rows[index] for index in indices]
+        old = calculate(subset, [parent_outputs[index] for index in indices], spec)[metric]
+        new = calculate(subset, [candidate_outputs[index] for index in indices], spec)[metric]
+        group_results[group] = {"rows": len(indices), "parent": old, "candidate": new}
+        # 组级容差仅防明显遗忘；主指标仍须达到总体增益要求。
+        if spec["task"] == "classification":
+            worst_group_ok &= new >= old - 0.05
+        else:
+            worst_group_ok &= new <= old * 1.05 + 1.0
+    accepted &= worst_group_ok
+    reason = ("provisional performance gate passed" if accepted else
+              "worst gate group regressed" if not worst_group_ok else "insufficient independent gain")
+    return {"accepted": accepted, "reason": reason,
             "metric": metric, "gain": gain, "threshold": threshold, "parent": before, "candidate": after,
-            "gate_groups": len({group_key(row, spec["task_id"]) for row in gate_rows})}
+            "gate_groups": len(grouped), "worst_group_ok": worst_group_ok,
+            "group_metrics": group_results}

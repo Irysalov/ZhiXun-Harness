@@ -53,6 +53,8 @@ def validate_candidate(spec, output_dir, parent_sha, train_sha, selection_sha, p
     history = output_dir / "history.jsonl"
     if any(not path.is_file() or path.is_symlink() for path in (report_path, checkpoint, history)):
         raise ValueError("candidate output is incomplete; preserve it for inspection")
+    if checkpoint.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("candidate checkpoint exceeds 64 MiB artifact limit")
     report = read_json(report_path)
     # 报告必须同时对应本轮父模型、实际数据、任务配置和已批准计划。
     if (report.get("profile") != spec["task_id"] or report.get("task") != spec["task"] or

@@ -44,3 +44,48 @@ def retrieve_prior(state, prior_round_ids, spec):
                         "batch_rows": batch["rows"]})
     return {"format": "zhixun.non-gate-experience.v1", "task_id": spec["task_id"],
             "history": history, "source_event_ids": [item["event_id"] for item in history]}
+
+
+def retrieve_stream(state, spec):
+    """读取累计流已结算轮次的非 gate 白名单事实，供下一轮使用。
+
+    只检查并提取 evidence、plan 和训练器的 selection 报告；不读取
+    decision.json、gate 预测或是否晋升。旧事件缺少某项时保留可验证部分。
+    """
+    history = []
+    for round_id, committed in state.get("rounds", {}).items():
+        run_dir = Path(committed["run_dir"])
+        event_path = run_dir / "event.json"
+        if digest_file(event_path) != committed["event_sha256"]:
+            raise ValueError("historical stream event changed")
+        event = read_json(event_path)
+        if event.get("format") != "zhixun.stream-event.v1" or event.get("task_id") != spec["task_id"]:
+            raise ValueError("historical stream event has wrong task or format")
+        item = {"event_id": digest_file(event_path), "round_id": round_id}
+        for field, filename in (("evidence_sha256", "evidence.json"), ("plan_sha256", "plan.json")):
+            expected = event.get(field)
+            if expected is None:
+                continue
+            path = run_dir / filename
+            if digest_file(path) != expected:
+                raise ValueError(f"historical stream {filename} changed")
+            value = read_json(path)
+            if field == "evidence_sha256":
+                item["new_rows"] = value["new_rows"]
+                item["mean_feature_shift"] = value["mean_feature_shift"]
+                item["batch_metric"] = (value["current_metrics"] or {}).get(spec["metric"])
+            else:
+                item["action"] = value["action"]
+                item["parameters"] = value["parameters"]
+        expected_report = event.get("training_report_sha256")
+        if expected_report is not None:
+            path = run_dir / "candidate" / "training.json"
+            if digest_file(path) != expected_report:
+                raise ValueError("historical selection training report changed")
+            report = read_json(path)
+            item["selection_before"] = report["validation_before"][spec["metric"]]
+            item["selection_after"] = report["validation_after"][spec["metric"]]
+        history.append(item)
+    return {"format": "zhixun.stream-experience.v1", "task_id": spec["task_id"],
+            "scope": "committed_non_gate_facts", "history": history,
+            "source_event_ids": [item["event_id"] for item in history]}

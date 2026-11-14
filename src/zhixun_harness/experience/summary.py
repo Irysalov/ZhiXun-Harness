@@ -22,3 +22,24 @@ def summarize_non_gate(context, spec):
     return {"format": "zhixun.non-gate-summary.v1", "task_id": spec["task_id"],
             "scope": "reused_public_selection_development_only",
             "source_event_ids": context["source_event_ids"], "items": items}
+
+
+def summarize_stream(context, spec):
+    """将累计流历史压成成功、未改善或未完成的可追溯经验。"""
+    if context.get("task_id") != spec["task_id"] or context.get("scope") != "committed_non_gate_facts":
+        raise ValueError("stream summary received unrelated experience")
+    items = []
+    for record in context["history"]:
+        if "selection_after" in record:
+            gain = (record["selection_after"] - record["selection_before"] if spec["task"] == "classification"
+                    else record["selection_before"] - record["selection_after"])
+            kind = "selection_improved" if gain > 0 else "selection_not_improved"
+        else:
+            gain = None
+            kind = "no_selection_result"
+        items.append({"event_id": record["event_id"], "round_id": record["round_id"],
+                      "kind": kind, "oriented_selection_gain": gain,
+                      "action": record.get("action"), "batch_metric": record.get("batch_metric")})
+    return {"format": "zhixun.stream-summary.v1", "task_id": spec["task_id"],
+            "scope": "non_gate_selection_only", "source_event_ids": context["source_event_ids"],
+            "items": items}
