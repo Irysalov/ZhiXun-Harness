@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from zhixun_harness.common import digest_file, read_json, write_once
 from zhixun_harness.core.stream import run_local_stream
+from zhixun_harness.data.pool import select_history_rows
 from zhixun_harness.integrations.local_platform import LocalPlatform
 
 
@@ -102,6 +103,280 @@ class StreamTests(unittest.TestCase):
             state = read_json(root / "runs" / "state" / "B.json")
             self.assertEqual(state["champion"]["checkpoint_sha256"], result["champion_sha256"])
             self.assertEqual(len(state["snapshot"]["row_sha256"]), 4)
+
+    def test_drift_window_uses_promoted_training_pool(self):
+        """晋升后从新父模型训练池开始比较，只监测后续到达的 train 样本。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline, config, _ = _fixture(root)
+            first, second = root / "first.jsonl", root / "second.jsonl"
+            old = [_row(f"n1-{index}", "n1", 100) for index in (1, 2)]
+            old += [_row(f"n2-{index}", "n2", 100) for index in (1, 2)]
+            recent = [_row(f"n3-{index}", "n3", 100) for index in (1, 2)]
+            recent += [_row(f"n4-{index}", "n4", 100) for index in (1, 2)]
+            _rows(first, old)
+            _rows(second, old + recent)
+            LocalPlatform.create(root / "platform", "B", [first, second])
+            with patch("zhixun_harness.core.stream.predict_rows", side_effect=_predict), \
+                 patch("zhixun_harness.core.stream.train_candidate", side_effect=_train):
+                result = run_local_stream("B", root / "platform", baseline, config, root / "runs")
+            self.assertTrue(result["rounds"][0]["decision"]["accepted"])
+            evidence = read_json(Path(result["rounds"][1]["run_dir"]) / "evidence.json")
+            self.assertEqual(evidence["ks_drift"]["reference_rows"], 8)
+            self.assertEqual(evidence["ks_drift"]["monitor_rows"], 4)
+            self.assertEqual(evidence["new_rows"], 4)
+
+    def test_sampled_old_history_does_not_become_new_after_promotion(self):
+        """抽掉的旧行保留在合法历史中，累计重发时不冒充新样本。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline, config, _ = _fixture(root)
+            package = baseline / "bearing"
+            old = []
+            for bearing in ("t1", "t2"):
+                for index in range(1, 51):
+                    row = _row(f"{bearing}-{index}", bearing, 10)
+                    row["meta"]["snapshot"] = index
+                    old.append(row)
+            _rows(package / "public" / "train.jsonl", old)
+            first = [_row(f"n1-{index}", "n1", 100) for index in (1, 2)]
+            first += [_row(f"n2-{index}", "n2", 100) for index in (1, 2)]
+            second = [_row(f"n3-{index}", "n3", 100) for index in (1, 2)]
+            second += [_row(f"n4-{index}", "n4", 100) for index in (1, 2)]
+            for index, row in enumerate(first + second, 1):
+                row["meta"]["snapshot"] = index
+            paths = [root / "first.jsonl", root / "second.jsonl"]
+            _rows(paths[0], first)
+            _rows(paths[1], first + second)
+            LocalPlatform.create(root / "platform", "B", paths)
+            with patch("zhixun_harness.core.stream.predict_rows", side_effect=_predict), \
+                 patch("zhixun_harness.core.stream.train_candidate", side_effect=_train):
+                result = run_local_stream("B", root / "platform", baseline, config, root / "runs",
+                                          decision_mode="always-train", history_mode="sampled")
+            self.assertTrue(result["rounds"][0]["decision"]["accepted"])
+            first_pool = read_json(Path(result["rounds"][0]["run_dir"]) / "pool.json")
+            self.assertEqual(first_pool["eligible_old_rows"], 100)
+            self.assertEqual(first_pool["selected_old_rows"], 60)
+            second_dir = Path(result["rounds"][1]["run_dir"])
+            history = read_json(second_dir / "legal_history.json")
+            self.assertEqual((history["eligible_old_rows"], history["pending_new_rows"]), (104, 4))
+            evidence = read_json(second_dir / "evidence.json")
+            self.assertEqual(evidence["new_rows"], 4)
+            self.assertEqual(evidence["ks_drift"]["reference_rows"], 64)
+            second_pool = read_json(second_dir / "pool.json")
+            self.assertEqual(second_pool["new_ids"], [row["id"] for row in second])
+            self.assertEqual(second_pool["eligible_old_rows"], 104)
+
+    def test_history_replay_modes_keep_distinct_old_pool_sizes(self):
+        """三种旧池规则从同一合法历史取样，抽样结果可重复。"""
+        old = []
+        for bearing in ("t1", "t2"):
+            for index in range(1, 101):
+                row = _row(f"{bearing}-{index}", bearing, 10)
+                row["meta"]["snapshot"] = index
+                old.append(row)
+        spec = {"task_id": "B"}
+        sizes = {"full": 200, "sampled": 60, "sampled-half": 100}
+        for mode, size in sizes.items():
+            with self.subTest(mode=mode):
+                selected, details = select_history_rows(spec, old, old, 4, mode)
+                repeated, _ = select_history_rows(spec, old, old, 4, mode)
+                self.assertEqual(len(selected), size)
+                self.assertEqual([row["id"] for row in selected],
+                                 [row["id"] for row in repeated])
+                self.assertEqual(details["eligible_old_rows"], 200)
+                self.assertEqual(details["selected_old_rows"], size)
+                self.assertEqual({row["meta"]["bearing"] for row in selected}, {"t1", "t2"})
+
+    def test_rejected_candidate_keeps_accumulated_drift_window(self):
+        """门控拒绝没有更换父模型，监测窗口仍包含之前到达的 train 行。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline, config, _ = _fixture(root)
+            first, second = root / "first.jsonl", root / "second.jsonl"
+            old = [_row(f"n1-{index}", "n1", 100) for index in (1, 2)]
+            old += [_row(f"n2-{index}", "n2", 100) for index in (1, 2)]
+            recent = [_row(f"n3-{index}", "n3", 100) for index in (1, 2)]
+            recent += [_row(f"n4-{index}", "n4", 100) for index in (1, 2)]
+            _rows(first, old)
+            _rows(second, old + recent)
+            LocalPlatform.create(root / "platform", "B", [first, second])
+
+            def unchanged_predict(spec, checkpoint, rows, output_path):
+                """父/候选预测相同，让两轮候选都无法通过 gate。"""
+                outputs = [{"outputs": {"value": 0.0}} for _ in rows]
+                write_once(output_path, "".join(json.dumps({"id": row["id"], **output}) + "\n"
+                                                for row, output in zip(rows, outputs)).encode())
+                return outputs
+
+            with patch("zhixun_harness.core.stream.predict_rows", side_effect=unchanged_predict), \
+                 patch("zhixun_harness.core.stream.train_candidate", side_effect=_train):
+                result = run_local_stream("B", root / "platform", baseline, config, root / "runs")
+            self.assertFalse(result["rounds"][0]["decision"]["accepted"])
+            evidence = read_json(Path(result["rounds"][1]["run_dir"]) / "evidence.json")
+            self.assertEqual(evidence["ks_drift"]["reference_rows"], 4)
+            self.assertEqual(evidence["ks_drift"]["monitor_rows"], 8)
+            self.assertEqual(evidence["new_rows"], 4)
+
+    def test_ks_window_excludes_selection_and_gate_roles(self):
+        """本地角色清单中的 selection/gate 行不能进入漂移检测。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline, config, _ = _fixture(root)
+            snapshot = root / "snapshot.jsonl"
+            train = [_row(f"n1-{index}", "n1", 100) for index in range(4)]
+            selection = [_row(f"s1-{index}", "s1", 100) for index in range(4)]
+            gate = [_row(f"g1-{index}", "g1", 100) for index in range(4)]
+            _rows(snapshot, train + selection + gate)
+            LocalPlatform.create(root / "platform", "B", [snapshot])
+            roles = root / "roles.json"
+            _save(roles, {"format": "zhixun.public-stream.v1", "task_id": "B",
+                          "roles": {"bearing:n1": "train", "bearing:s1": "selection",
+                                    "bearing:g1": "gate"},
+                          "snapshots": [{"round_id": "round-01", "sha256": digest_file(snapshot)}]})
+            with patch("zhixun_harness.core.stream.predict_rows", side_effect=_predict), \
+                 patch("zhixun_harness.core.stream.train_candidate", side_effect=_train):
+                result = run_local_stream("B", root / "platform", baseline, config, root / "runs",
+                                          roles_path=roles)
+            evidence = read_json(Path(result["rounds"][0]["run_dir"]) / "evidence.json")
+            self.assertEqual(evidence["ks_drift"]["monitor_rows"], len(train))
+            self.assertEqual(evidence["new_rows"], len(train))
+
+    def test_restarting_with_changed_roles_keeps_parent(self):
+        """角色清单改变时，旧 gate 组不能在后续轮次被改作训练。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline, config, checkpoint = _fixture(root)
+            first, second = root / "first.jsonl", root / "second.jsonl"
+            train = [_row(f"n1-{index}", "n1", 10) for index in range(4)]
+            gate = [_row(f"g1-{index}", "g1", 10) for index in range(4)]
+            _rows(first, train + gate)
+            _rows(second, train + gate)
+            LocalPlatform.create(root / "platform", "B", [first, second])
+            roles = root / "roles.json"
+            manifest = {"format": "zhixun.public-stream.v1", "task_id": "B",
+                        "roles": {"bearing:n1": "train", "bearing:g1": "gate"},
+                        "snapshots": [{"round_id": f"round-{index:02d}", "sha256": digest_file(path)}
+                                      for index, path in enumerate((first, second), start=1)]}
+            _save(roles, manifest)
+            with patch("zhixun_harness.core.stream.predict_rows", side_effect=_predict):
+                run_local_stream("B", root / "platform", baseline, config, root / "runs",
+                                 roles_path=roles, max_rounds=1)
+                manifest["roles"] = {"bearing:n1": "gate", "bearing:g1": "train"}
+                _save(roles, manifest)
+                result = run_local_stream("B", root / "platform", baseline, config,
+                                          root / "runs", roles_path=roles)
+            self.assertEqual(result["rounds"][0]["decision"]["kind"], "FallbackKeep")
+            self.assertEqual(result["champion_sha256"], digest_file(checkpoint))
+
+    def test_training_pool_unites_recent_warning_batches(self):
+        """轻度警告后发生明确退化时，只把连续警告批次并入父池。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline, config, _ = _fixture(root)
+            package = baseline / "bearing"
+            initial = [_row(f"t{group}-{index}", f"t{group}", 10)
+                       for group in (1, 2) for index in range(20)]
+            _rows(package / "public" / "train.jsonl", initial)
+            warning = [_row(f"n1-{index}", "n1", 10.7) for index in range(20)]
+            drift = [_row(f"n2-{index}", "n2", 100) for index in range(20)]
+            first, second = root / "first.jsonl", root / "second.jsonl"
+            _rows(first, warning)
+            _rows(second, warning + drift)
+            LocalPlatform.create(root / "platform", "B", [first, second])
+            with patch("zhixun_harness.core.stream.predict_rows", side_effect=_predict), \
+                 patch("zhixun_harness.core.stream.train_candidate", side_effect=_train):
+                result = run_local_stream("B", root / "platform", baseline, config, root / "runs")
+            self.assertEqual(result["rounds"][0]["decision"]["kind"], "NoTrain")
+            run_dir = Path(result["rounds"][1]["run_dir"])
+            plan = read_json(run_dir / "plan.json")
+            pool = read_json(run_dir / "pool.json")
+            self.assertEqual(plan["warning_round_ids"], ["round-01", "round-02"])
+            self.assertEqual(pool["rows"], 80)
+            self.assertEqual(pool["per_round_rows"], {"round-01": 20, "round-02": 20})
+
+    def test_safe_batch_closes_previous_warning_zone(self):
+        """中间批次恢复安全后，旧警告批次不进入新的候选训练池。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline, config, _ = _fixture(root)
+            package = baseline / "bearing"
+            _rows(package / "public" / "train.jsonl",
+                  [_row(f"t{group}-{index}", f"t{group}", 10)
+                   for group in (1, 2) for index in range(20)])
+            warning = [_row(f"n1-{index}", "n1", 10.7) for index in range(20)]
+            safe = [_row(f"n2-{index}", "n2", 10) for index in range(20)]
+            drift = [_row(f"n3-{index}", "n3", 100) for index in range(20)]
+            paths = [root / f"round-{index}.jsonl" for index in (1, 2, 3)]
+            for path, rows in zip(paths, (warning, warning + safe, warning + safe + drift)):
+                _rows(path, rows)
+            LocalPlatform.create(root / "platform", "B", paths)
+            with patch("zhixun_harness.core.stream.predict_rows", side_effect=_predict), \
+                 patch("zhixun_harness.core.stream.train_candidate", side_effect=_train):
+                result = run_local_stream("B", root / "platform", baseline, config, root / "runs")
+            run_dir = Path(result["rounds"][2]["run_dir"])
+            self.assertEqual(read_json(run_dir / "plan.json")["warning_round_ids"], ["round-03"])
+            pool_rows = [json.loads(line) for line in (run_dir / "training_pool.jsonl").read_text().splitlines()]
+            self.assertEqual(len(pool_rows), 60)
+            self.assertFalse(any(row["id"].startswith(("n1-", "n2-")) for row in pool_rows))
+
+    def test_ablation_pool_uses_all_untrained_rows_with_fixed_parameters(self):
+        """关闭检测器后仍用原验证集门控，并累计未被采纳的新行。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline, config, _ = _fixture(root)
+            first = [_row(f"n1-{index}", "n1", 10) for index in range(4)]
+            second = [_row(f"n2-{index}", "n2", 10) for index in range(4)]
+            paths = [root / "first.jsonl", root / "second.jsonl"]
+            _rows(paths[0], first)
+            _rows(paths[1], first + second)
+            for pool_mode in ("all-untrained", "warning-window"):
+                LocalPlatform.create(root / f"platform-{pool_mode}", "B", paths)
+
+            def unchanged_predict(spec, checkpoint, rows, output_path):
+                """父/候选预测相同，让门控拒绝并保留未训累计窗口。"""
+                outputs = [{"outputs": {"value": 0.0}} for _ in rows]
+                write_once(output_path, "".join(json.dumps({"id": row["id"], **item}) + "\n"
+                                                for row, item in zip(rows, outputs)).encode())
+                return outputs
+
+            for pool_mode, expected_rows in (("all-untrained", 12), ("warning-window", 8)):
+                with self.subTest(pool_mode=pool_mode), \
+                     patch("zhixun_harness.core.stream.predict_rows", side_effect=unchanged_predict), \
+                     patch("zhixun_harness.core.stream.train_candidate", side_effect=_train):
+                    result = run_local_stream("B", root / f"platform-{pool_mode}", baseline, config,
+                                              root / f"runs-{pool_mode}", decision_mode="always-train",
+                                              pool_mode=pool_mode)
+                self.assertEqual([item["decision"]["kind"] for item in result["rounds"]],
+                                 ["GateDecision", "GateDecision"])
+                run_dir = Path(result["rounds"][1]["run_dir"])
+                evidence = read_json(run_dir / "evidence.json")
+                self.assertEqual(evidence["batch_ks_drift"]["status"], "disabled")
+                self.assertIsNone(evidence["mean_feature_shift"])
+                self.assertEqual(read_json(run_dir / "pool.json")["rows"], expected_rows)
+                self.assertEqual(read_json(run_dir / "training_plan.json")["epochs"], 1)
+
+    def test_ablation_mode_cannot_change_after_a_committed_round(self):
+        """恢复运行时拒绝把另一种消融模式接到既有 Champion 后面。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline, config, _ = _fixture(root)
+            snapshot = root / "snapshot.jsonl"
+            _rows(snapshot, [_row(f"n-{index}", "n1", 10) for index in range(4)])
+            LocalPlatform.create(root / "platform", "B", [snapshot, snapshot])
+            with patch("zhixun_harness.core.stream.predict_rows", side_effect=_predict), \
+                 patch("zhixun_harness.core.stream.train_candidate", side_effect=_train):
+                run_local_stream("B", root / "platform", baseline, config, root / "runs",
+                                 max_rounds=1, decision_mode="always-train")
+            with self.assertRaisesRegex(ValueError, "decision mode changed"):
+                run_local_stream("B", root / "platform", baseline, config, root / "runs",
+                                 decision_mode="performance-only")
+            with self.assertRaisesRegex(ValueError, "pool mode changed"):
+                run_local_stream("B", root / "platform", baseline, config, root / "runs",
+                                 decision_mode="always-train", pool_mode="warning-window")
+            with self.assertRaisesRegex(ValueError, "history mode changed"):
+                run_local_stream("B", root / "platform", baseline, config, root / "runs",
+                                 decision_mode="always-train", history_mode="sampled")
 
     def test_training_failure_keeps_original_champion_and_submits(self):
         """候选训练失败仍结算 FallbackKeep，并保持原检查点和配置。"""

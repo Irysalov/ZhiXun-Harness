@@ -72,8 +72,15 @@ def retrieve_stream(state, spec):
             value = read_json(path)
             if field == "evidence_sha256":
                 item["new_rows"] = value["new_rows"]
+                item["reference_checkpoint_sha256"] = value.get("reference_checkpoint_sha256")
+                item["warnings"] = value.get("warnings")
                 item["mean_feature_shift"] = value["mean_feature_shift"]
                 item["batch_metric"] = (value["current_metrics"] or {}).get(spec["metric"])
+                drift = value.get("ks_drift")
+                if drift is not None:
+                    item["ks_drift"] = {"status": drift["status"], "is_drift": drift["is_drift"],
+                                        "monitor_rows": drift["monitor_rows"],
+                                        "affected_features": len(drift["drifted_feature_indices"])}
             else:
                 item["action"] = value["action"]
                 item["parameters"] = value["parameters"]

@@ -7,12 +7,12 @@ from pathlib import Path
 import subprocess
 import sys
 
-from zhixun_harness.common import read_json, write_once
+from zhixun_harness.common import digest_file, read_json, write_once
 from zhixun_harness.core.replay import run_replay
 from zhixun_harness.core.runner import run_once
 from zhixun_harness.core.stream import run_local_stream
 from zhixun_harness.data.prepare_public import prepare_public
-from zhixun_harness.data.public_stream import prepare_research_stream
+from zhixun_harness.data.public_stream import MONITOR_FORMAT, prepare_monitor_stream, prepare_research_stream
 from zhixun_harness.data.public_sources import inspect_public_sources
 from zhixun_harness.integrations.local_platform import LocalPlatform
 from zhixun_harness.integrations.bundle import stage_baselines
@@ -51,7 +51,10 @@ def main():
     prepare = sub.add_parser("platform-prepare", help="register local cumulative snapshots")
     prepare.add_argument("--task", choices=("A", "B", "C"), required=True)
     prepare.add_argument("--platform-root", type=Path, required=True)
-    prepare.add_argument("--snapshots", type=Path, nargs="+", required=True)
+    snapshot_source = prepare.add_mutually_exclusive_group(required=True)
+    snapshot_source.add_argument("--snapshots", type=Path, nargs="+")
+    snapshot_source.add_argument("--stream-manifest", type=Path,
+                                 help="verified monitor-only stream manifest")
     sources = sub.add_parser("sources-audit", help="verify public A archives without using them for training")
     sources.add_argument("--raw-root", type=Path, required=True)
     sources.add_argument("--output", type=Path, required=True)
@@ -62,17 +65,29 @@ def main():
     convert.add_argument("--bearing-root", type=Path)
     bundle = sub.add_parser("stage-baselines", help="copy verified official baseline files into image context")
     bundle.add_argument("--output-root", type=Path, default=Path.cwd() / "bundle")
-    research = sub.add_parser("prepare-stream", help="lock public A data roles and create local cumulative rounds")
+    research = sub.add_parser("prepare-stream", help="reproduce the older public A role-split stream")
     research.add_argument("--task", choices=("A", "B", "C"), required=True)
     research.add_argument("--conversion-root", type=Path, required=True)
     research.add_argument("--output-root", type=Path, required=True)
     research.add_argument("--rounds", type=int, default=10)
+    monitor = sub.add_parser("prepare-monitor-stream", help="create ten public A monitor-only cumulative rounds")
+    monitor.add_argument("--task", choices=("A", "B", "C"), required=True)
+    monitor.add_argument("--conversion-root", type=Path, required=True)
+    monitor.add_argument("--output-root", type=Path, required=True)
     stream = sub.add_parser("stream", help="run provisional autonomous decisions on local cumulative batches")
     stream.add_argument("--task", choices=("A", "B", "C"), required=True)
     stream.add_argument("--platform-root", type=Path, required=True)
     stream.add_argument("--max-rounds", type=int)
     stream.add_argument("--strict-linux", action="store_true")
     stream.add_argument("--roles", type=Path, help="locked public A research roles; local simulation only")
+    stream.add_argument("--decision-mode", default="native",
+                        choices=("native", "combined", "performance-only", "ks-only", "always-train",
+                                 "refined"),
+                        help="native policy, fixed-parameter ablation, or refined evidence rule")
+    stream.add_argument("--pool-mode", choices=("warning-window", "all-untrained"),
+                        help="select recent warning rounds or all visible rows untrained by the parent")
+    stream.add_argument("--history-mode", choices=("full", "sampled", "sampled-half"), default="full",
+                        help="replay the complete eligible old history or a deterministic grouped sample")
     status = sub.add_parser("status", help="read the active local champion and completed rounds")
     status.add_argument("--task", choices=("A", "B", "C"), required=True)
     predict = sub.add_parser("predict", help="independent stdin/stdout baseline prediction entrance")
@@ -90,7 +105,26 @@ def main():
             result = run_replay(args.task, args.rounds, args.baseline_root, args.config_root, args.runs_root,
                                 strict_linux=args.strict_linux, stop_after_round=args.stop_after_round)
         elif args.command == "platform-prepare":
-            platform = LocalPlatform.create(args.platform_root, args.task, args.snapshots)
+            snapshots = args.snapshots
+            if args.stream_manifest is not None:
+                stream_manifest = read_json(args.stream_manifest)
+                if not isinstance(stream_manifest, dict):
+                    raise ValueError("monitor stream manifest must be an object")
+                rounds = stream_manifest.get("snapshots")
+                if (stream_manifest.get("format") != MONITOR_FORMAT or
+                        stream_manifest.get("task_id") != args.task or
+                        not isinstance(rounds, list) or len(rounds) != 10 or
+                        any(not isinstance(item, dict) or
+                            item.get("round_id") != f"round-{number:02d}" or
+                            not isinstance(item.get("path"), str) or
+                            not isinstance(item.get("sha256"), str)
+                            for number, item in enumerate(rounds, 1))):
+                    raise ValueError("monitor stream manifest has wrong task or round order")
+                snapshots = [Path(item["path"]) for item in rounds]
+                if any(not path.is_file() or digest_file(path) != item["sha256"]
+                       for path, item in zip(snapshots, rounds)):
+                    raise ValueError("monitor stream snapshot changed after preparation")
+            platform = LocalPlatform.create(args.platform_root, args.task, snapshots)
             result = {"status": "prepared", "task_id": args.task,
                       "rounds": len(platform.manifest["rounds"]), "platform_root": str(platform.root)}
         elif args.command == "sources-audit":
@@ -105,12 +139,17 @@ def main():
         elif args.command == "prepare-stream":
             result = prepare_research_stream(args.task, args.baseline_root, args.config_root,
                                              args.conversion_root, args.output_root, args.rounds)
+        elif args.command == "prepare-monitor-stream":
+            result = prepare_monitor_stream(args.task, args.baseline_root, args.config_root,
+                                            args.conversion_root, args.output_root)
         elif args.command == "stream":
             if args.max_rounds is not None and args.max_rounds < 1:
                 raise ValueError("max-rounds must be positive")
             result = run_local_stream(args.task, args.platform_root, args.baseline_root,
                                       args.config_root, args.runs_root, strict_linux=args.strict_linux,
-                                      max_rounds=args.max_rounds, roles_path=args.roles)
+                                      max_rounds=args.max_rounds, roles_path=args.roles,
+                                      decision_mode=args.decision_mode, pool_mode=args.pool_mode,
+                                      history_mode=args.history_mode)
         elif args.command == "predict":
             spec = load_spec(args.task, args.baseline_root, args.config_root)
             preflight(spec)

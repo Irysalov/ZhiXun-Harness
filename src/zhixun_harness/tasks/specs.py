@@ -5,6 +5,7 @@ import platform
 import sys
 
 import numpy as np
+import scipy
 
 from zhixun_harness.common import digest_file, read_json
 
@@ -56,6 +57,8 @@ def preflight(spec, strict_linux=False):
     """
     if np.__version__ != "1.26.4":
         raise ValueError(f"numpy 1.26.4 required, found {np.__version__}")
+    if scipy.__version__ != "1.15.3":
+        raise ValueError(f"scipy 1.15.3 required, found {scipy.__version__}")
     if strict_linux and (sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64")):
         raise ValueError("acceptance requires Linux/AMD64")
     root = spec["package_root"]
@@ -70,6 +73,7 @@ def preflight(spec, strict_linux=False):
         raise ValueError("wrong task profile")
     if spec["task_id"] == "B" and (profile.get("target_unit") != "minutes" or info.get("target_unit") != "minutes"):
         raise ValueError("B must use the current minutes RUL profile")
-    return {"python": sys.version.split()[0], "numpy": np.__version__, "platform": sys.platform,
+    return {"python": sys.version.split()[0], "numpy": np.__version__, "scipy": scipy.__version__,
+            "platform": sys.platform,
             "machine": platform.machine(), "package": spec["package"], "source_sha256": snapshot,
             "profile": profile, "baseline_info": info}

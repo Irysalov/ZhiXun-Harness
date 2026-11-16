@@ -39,7 +39,8 @@ def summarize_stream(context, spec):
             kind = "no_selection_result"
         items.append({"event_id": record["event_id"], "round_id": record["round_id"],
                       "kind": kind, "oriented_selection_gain": gain,
-                      "action": record.get("action"), "batch_metric": record.get("batch_metric")})
+                      "action": record.get("action"), "batch_metric": record.get("batch_metric"),
+                      "warnings": record.get("warnings")})
     return {"format": "zhixun.stream-summary.v1", "task_id": spec["task_id"],
             "scope": "non_gate_selection_only", "source_event_ids": context["source_event_ids"],
             "items": items}

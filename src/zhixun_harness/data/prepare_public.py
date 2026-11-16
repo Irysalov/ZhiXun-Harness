@@ -43,8 +43,8 @@ def _reference_rows(spec):
 def prepare_public(task_id, raw_root, baseline_root, config_root, output_root, *, bearing_root=None):
     """转换一个任务的公开原档案并写不可变清单；不接触隐藏 B 包。
 
-    返回的 ``conversion_verified`` 仅说明已知基线行可复现；是否允许把
-    其余公开行加入某轮训练，还须由独立、预锁定的数据角色清单决定。
+    返回的 ``conversion_verified`` 仅说明已知基线行可复现；其余公开行
+    的具体用途由后续本地模拟方案确定，正式训练权限以平台规定为准。
     """
     spec = load_spec(task_id, baseline_root, config_root)
     checked = preflight(spec)

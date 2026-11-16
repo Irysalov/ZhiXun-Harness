@@ -1,15 +1,17 @@
-"""从已核对的公开 A 数据构造带固定数据角色的本地累计流。"""
+"""从已核对的公开 A 数据构造本地累计流，不修改原始工业基线。"""
 
+import hashlib
 import json
 from pathlib import Path
 import re
 
-from zhixun_harness.common import digest_file, read_json, write_once
+from zhixun_harness.common import digest_file, digest_json, read_json, write_once
 from zhixun_harness.data.audit import group_key, read_public
 from zhixun_harness.tasks.specs import load_spec, preflight
 
 
 FORMAT = "zhixun.public-stream.v1"
+MONITOR_FORMAT = "zhixun.monitor-stream.v1"
 
 
 def _encode_rows(rows):
@@ -31,15 +33,8 @@ def _group_order(task_id, rows):
     return (meta["source_subset"], meta["unit"])
 
 
-def prepare_research_stream(task_id, baseline_root, config_root, conversion_root, output_root, rounds=10):
-    """验证原始数据转换与基线重叠，并预锁定未来分组的数据用途。
-
-    这只是公开 A 的本地实验流，不代表正式平台的下发顺序。每组在所有
-    轮次保持同一角色；selection/gate 永不进入训练池，初始 train 和
-    validation 不重复下发。清单和累计快照只创建一次，重跑须逐字节一致。
-    """
-    if not 1 <= rounds <= 10:
-        raise ValueError("research stream requires 1..10 rounds")
+def _verified_public(task_id, baseline_root, config_root, conversion_root):
+    """核对转换文件、原基线已见样本和不可拆分的来源组，供两种本地流共用。"""
     spec = load_spec(task_id, baseline_root, config_root)
     preflight(spec)
     converted = Path(conversion_root).resolve() / task_id
@@ -53,7 +48,8 @@ def prepare_research_stream(task_id, baseline_root, config_root, conversion_root
     validation, validation_ids, validation_groups, _ = read_public(
         spec["package_root"] / "public/validation.jsonl", spec, paths)
     all_rows, all_ids, _, _ = read_public(source, spec, paths)
-    if not initial_ids | validation_ids <= all_ids or initial_groups & validation_groups:
+    if (not initial_ids | validation_ids <= all_ids or initial_ids & validation_ids or
+            initial_groups & validation_groups):
         raise ValueError("converted data does not contain disjoint official references")
     by_group = {}
     for row in all_rows:
@@ -64,6 +60,19 @@ def prepare_research_stream(task_id, baseline_root, config_root, conversion_root
             raise ValueError(f"official train/validation cuts through group: {group}")
     future_groups = sorted(set(by_group) - initial_groups - validation_groups,
                            key=lambda group: _group_order(task_id, by_group[group]))
+    return converted, manifest, initial, validation, all_rows, by_group, future_groups
+
+
+def prepare_research_stream(task_id, baseline_root, config_root, conversion_root, output_root, rounds=10):
+    """保留旧版整组角色研究流，供已完成实验原样复现。
+
+    每组在所有轮次保持同一 train/selection/gate 角色；该入口不代表
+    新确定的“所有新增数据仅用于监测”的默认实验方案。
+    """
+    if not 1 <= rounds <= 10:
+        raise ValueError("research stream requires 1..10 rounds")
+    converted, manifest, initial, validation, all_rows, by_group, future_groups = _verified_public(
+        task_id, baseline_root, config_root, conversion_root)
     if len(future_groups) < 3:
         raise ValueError("at least three unseen groups are needed for train/selection/gate")
     roles = {}
@@ -105,6 +114,98 @@ def prepare_research_stream(task_id, baseline_root, config_root, conversion_root
                                 if assigned == role) for role in ("train", "selection", "gate")}}
     write_once(output_root / "roles.json", (json.dumps(result, ensure_ascii=False, sort_keys=True,
                                                         indent=2, allow_nan=False) + "\n").encode("utf-8"))
+    return result
+
+
+def _monitor_rounds(task_id, by_group, future_groups):
+    """为每个新样本指定唯一开放轮次；仅安排到达时间，不划分数据用途。"""
+    release = {}
+    if task_id == "A":
+        if set(future_groups) != {f"batch:{number}" for number in range(3, 11)}:
+            raise ValueError("A monitor stream requires original batches 3..10")
+        stages = {3: (1,), 4: (2,), 5: (2,), 6: (3, 4), 7: (5, 6),
+                  8: (7,), 9: (8,), 10: (9, 10)}
+        for batch, rounds in stages.items():
+            rows = by_group[f"batch:{batch}"]
+            if len(rounds) == 2:
+                # 原文件按类别聚集；稳定哈希均分，避免直接截半造成类别缺失。
+                rows = sorted(rows, key=lambda row: (hashlib.sha256(row["id"].encode()).digest(),
+                                                     row["id"]))
+                if len(rows) < 2:
+                    raise ValueError("A source batch is too small to split")
+            cut = len(rows) // 2 if len(rounds) == 2 else len(rows)
+            for index, row in enumerate(rows):
+                release[row["id"]] = rounds[0] if index < cut else rounds[-1]
+    elif task_id == "B":
+        if len(future_groups) != 3:
+            raise ValueError("B monitor stream requires three unseen bearings")
+        for group in future_groups:
+            rows = sorted(by_group[group], key=lambda row: row["meta"]["snapshot"])
+            if (len(rows) < 10 or
+                    [row["meta"]["snapshot"] for row in rows] != list(range(1, len(rows) + 1))):
+                raise ValueError("B bearing snapshots must be complete and ordered")
+            for index, row in enumerate(rows):
+                release[row["id"]] = 1 + index * 10 // len(rows)
+    else:
+        if len(future_groups) < 10:
+            raise ValueError("C monitor stream needs at least ten unseen engines")
+        total_rows = [0] * 10
+        subset_rows = [{} for _ in range(10)]
+        subsets = sorted({by_group[group][0]["meta"]["source_subset"] for group in future_groups})
+        for subset in subsets:
+            groups = [group for group in future_groups
+                      if by_group[group][0]["meta"]["source_subset"] == subset]
+            for group in sorted(groups, key=lambda key: (-len(by_group[key]), key)):
+                # 整机入同一轮；先平衡该 FD 工况，再兼顾全轮行数。
+                slot = min(range(10), key=lambda index: (subset_rows[index].get(subset, 0),
+                                                        total_rows[index], index))
+                count = len(by_group[group])
+                subset_rows[slot][subset] = subset_rows[slot].get(subset, 0) + count
+                total_rows[slot] += count
+                for row in by_group[group]:
+                    release[row["id"]] = slot + 1
+    if len(release) != sum(len(by_group[group]) for group in future_groups) or set(release.values()) != set(range(1, 11)):
+        raise ValueError("monitor stream does not release every new sample across ten rounds")
+    return release
+
+
+def prepare_monitor_stream(task_id, baseline_root, config_root, conversion_root, output_root):
+    """只用原 validation 做 selection/gate，生成十轮仅含新监测样本的累计快照。
+
+    本地预先规划开放顺序供模拟平台使用；Harness 运行时仍须先提交当前
+    决定，才可读取下一轮快照。正式平台怎样分批必须以其实际接口为准。
+    """
+    converted, source_manifest, initial, validation, all_rows, by_group, future_groups = _verified_public(
+        task_id, baseline_root, config_root, conversion_root)
+    release = _monitor_rounds(task_id, by_group, future_groups)
+    output_root = Path(output_root).resolve() / task_id
+    if (output_root / "roles.json").exists():
+        raise ValueError("monitor stream must use a separate directory from the old role stream")
+    output_root.mkdir(parents=True, exist_ok=True)
+    visible = set()
+    snapshots = []
+    for number in range(1, 11):
+        new_ids = {sample_id for sample_id, round_number in release.items() if round_number == number}
+        visible.update(new_ids)
+        rows = [row for row in all_rows if row["id"] in visible]
+        if len(rows) != len(visible):
+            raise ValueError("cumulative monitor snapshot has missing or duplicated rows")
+        path = output_root / f"round-{number:02d}.jsonl"
+        write_once(path, _encode_rows(rows))
+        snapshots.append({"round_id": f"round-{number:02d}", "path": str(path),
+                          "sha256": digest_file(path), "rows": len(rows),
+                          "new_rows": len(new_ids), "new_ids_sha256": digest_json(sorted(new_ids)),
+                          "new_groups": sorted({group_key(row, task_id) for row in rows
+                                                if row["id"] in new_ids})})
+    result = {"format": MONITOR_FORMAT, "task_id": task_id,
+              "scope": "public_A_local_monitor_only", "rounds": 10,
+              "conversion_sha256": digest_file(converted / "manifest.json"),
+              "converted_rows_sha256": source_manifest["output_sha256"],
+              "initial_rows": len(initial), "validation_rows": len(validation),
+              "monitor_rows": len(release), "validation_use": "baseline_selection_and_gate_only",
+              "snapshots": snapshots}
+    write_once(output_root / "manifest.json", (json.dumps(result, ensure_ascii=False, sort_keys=True,
+                                                           indent=2, allow_nan=False) + "\n").encode("utf-8"))
     return result
 
 
