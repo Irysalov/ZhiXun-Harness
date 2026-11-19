@@ -154,6 +154,7 @@ activemq-data/
 .envrc
 .venv
 runs/
+SDK/simulator/runs/
 bundle/
 dev_data/
 *.tar
