@@ -71,31 +71,41 @@ def ks_drift(task_id: str, reference: list[dict], current: list[dict]) -> dict:
 
 def evidence(task_id: str, new_rows: list[dict], reference_rows: list[dict],
              selection_rows: list[dict], parent_checkpoint, classes: list[str], predictor) -> dict:
-    """只向策略返回新行与 selection 的证据，不读取 gate。"""
-    reference = metrics(selection_rows, predictor(task_id, parent_checkpoint, selection_rows), task_id, classes)
-    current = (metrics(new_rows, predictor(task_id, parent_checkpoint, new_rows), task_id, classes)
-               if new_rows else None)
-    drift = ks_drift(task_id, reference_rows, new_rows)
+    """用更新前父模型形成可交给 Strategy 的非 gate 证据。
+
+    ``new_rows`` 是本轮新到的监测行；``reference_rows`` 供 K-S 比较；
+    ``selection_rows`` 供监督性能参考。``predictor`` 只对输入特征预测。
+    返回监督退化级别、K-S 报警和两侧指标，不读取 gate。
+    """
+    selection_metrics = metrics(selection_rows,
+                                predictor(task_id, parent_checkpoint, selection_rows), task_id, classes)
+    new_batch_metrics = (metrics(new_rows, predictor(task_id, parent_checkpoint, new_rows), task_id, classes)
+                         if new_rows else None)
+    input_drift = ks_drift(task_id, reference_rows, new_rows)
     if not new_rows:
-        supervised = {"level": "insufficient", "drop": None}
+        supervised_signal = {"level": "insufficient", "drop": None}
     elif task_id == "A":
-        support = current["class_support"]
-        enough = len(support) >= 2 and min(support.values()) >= 10
-        present = list(support)
-        baseline = sum(reference["class_f1"][label] for label in present) / len(present)
-        observed = sum(current["class_f1"][label] for label in present) / len(present)
-        drop = baseline - observed
-        supervised = {"level": ("insufficient" if not enough else "drift" if drop >= .03
-                                else "warning" if drop >= .02 else "safe"),
-                      "drop": drop, "severe": drop >= .10}
+        class_support = new_batch_metrics["class_support"]
+        enough_labels = len(class_support) >= 2 and min(class_support.values()) >= 10
+        present_classes = list(class_support)
+        selection_f1 = sum(selection_metrics["class_f1"][label] for label in present_classes) / len(present_classes)
+        new_batch_f1 = sum(new_batch_metrics["class_f1"][label] for label in present_classes) / len(present_classes)
+        performance_drop = selection_f1 - new_batch_f1
+        supervised_signal = {"level": ("insufficient" if not enough_labels else "drift" if performance_drop >= .03
+                                       else "warning" if performance_drop >= .02 else "safe"),
+                             "drop": performance_drop, "severe": performance_drop >= .10}
     else:
-        enough = len(new_rows) >= 20
-        baseline, observed = reference["rmse"], current["rmse"]
-        drop = observed - baseline
-        supervised = {"level": ("insufficient" if not enough else "drift" if observed >= max(baseline * 1.10, baseline + 1)
-                                else "warning" if observed >= max(baseline * 1.05, baseline + .5) else "safe"),
-                      "drop": drop, "severe": observed >= max(baseline * 1.30, baseline + 2)}
-    return {"new_rows": len(new_rows), "reference_metric": reference,
-            "current_metric": current, "supervised": supervised,
-            "input_ks": drift, "group_metadata_available": False}
+        enough_labels = len(new_rows) >= 20
+        selection_rmse = selection_metrics["rmse"]
+        new_batch_rmse = new_batch_metrics["rmse"]
+        performance_drop = new_batch_rmse - selection_rmse
+        supervised_signal = {"level": ("insufficient" if not enough_labels else "drift"
+                                       if new_batch_rmse >= max(selection_rmse * 1.10, selection_rmse + 1)
+                                       else "warning" if new_batch_rmse >= max(selection_rmse * 1.05, selection_rmse + .5)
+                                       else "safe"),
+                             "drop": performance_drop,
+                             "severe": new_batch_rmse >= max(selection_rmse * 1.30, selection_rmse + 2)}
+    return {"new_rows": len(new_rows), "reference_metric": selection_metrics,
+            "current_metric": new_batch_metrics, "supervised": supervised_signal,
+            "input_ks": input_drift, "group_metadata_available": False}
 

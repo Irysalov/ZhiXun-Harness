@@ -1,6 +1,10 @@
 # ZhiXun-Harness
 智训引擎Harness框架
 
+**当前 SDK 适配版**位于 [`SDK/submission/`](SDK/submission/)，默认将新到达样本稳定三分为训练、selection 和 gate。单轮入口 `runner.py` 依次调用 System state、Experience、Strategy、Improver、Target、Verifier 和 Successor 模块；各模块输入、输出与运行方式见[SDK 版本说明](SDK/版本说明.md)，数据划分依据见[关键实验说明](SDK/关键实验说明.md)。以下保留 2026-11-17 以前的本地规则版说明，供旧实验复现。
+
+## SDK 接入前的本地规则版
+
 当前已完成本地规则驱动的 A/B/C 多轮闭环：三套公开 A 原档案转换与基线样本对照、十轮累计快照、更新前预测、分级警告与 Train/NoTrain、训练池构造、原检查点续训、独立开发 gate、晋升/回滚与非 gate 经验回流。当前默认的 `prepare-monitor-stream` 将原基线 train/validation 之外的新样本全部作为监测兼候选训练数据；selection/gate 只从原 validation 固定划分。每轮模拟快照重发此前下发的新行；合法旧历史与本轮实际训练池分开记录，旧行默认完整回放。旧 `prepare-stream` 的整组角色研究流保留供历史实验复现。真实公开数据上的默认流 A/B/C 十轮已顺序完成并保存决定与回执；其阈值和收益尚未经过独立标定。`stream --decision-mode` 支持原生规则、`refined` 和四组检测信号消融；`--pool-mode` 选未训新行，`--history-mode` 选合法旧行。各对照组须用独立运行目录，结果见[近期任务说明](docs/近期任务说明.md)。Docker 镜像暂存工具将赛事原基线必需文件按 SHA 复制到忽略目录 `bundle/`。现已取得官方 `contest_harness` SDK 1.0.2；当前镜像尚未安装它，也没有 `/app/harness.py` 与 `contest_submission.py` 正式入口。PyTRiO Qwen3.8-27B、SwanLab 与隐藏 B 评测尚未接入，**不能把本地模拟视为正式提交兼容性或得分证明**。接入差异见[官方 SDK 接入核对](docs/官方SDK接入核对.md)，当前本地流程见[公开 A 闭环与镜像说明](docs/公开A闭环与镜像说明.md)及[程序与流水线说明](docs/程序与流水线说明.md)。项目文档：
 
 - [项目蓝本](docs/项目蓝本.md)（第 4 节是最终目标简图和模块分工；不代表全部已实现）

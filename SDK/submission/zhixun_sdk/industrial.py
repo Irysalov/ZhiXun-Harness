@@ -1,15 +1,12 @@
-"""只读装载原工业模型代码，并从 SDK 提供的父检查点真实续训。"""
+"""定位原工业模型包、核对 SDK 父检查点并提供批量或单样本预测。"""
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import json
-import math
 import os
 from pathlib import Path
-import subprocess
-import sys
 from functools import lru_cache
 
 import numpy as np
@@ -21,7 +18,6 @@ PACKAGE_NAMES = {
     "C": "cpu-c-guide-20261110-v1",
 }
 DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "industrial_baselines"
-CODE_FILES = ("model.py", "data.py", "train.py", "predict.py")
 
 
 def package_root(task_id: str) -> Path:
@@ -123,54 +119,3 @@ def predict_one(sample, model_dir: Path):
         raise ValueError("预测上下文没有 A/B/C 数据集身份")
     result = predict_rows(task_id, artifact, [{"inputs": sample.inputs}])[0]
     return result["outputs"]
-
-
-def train_from_parent(task_id: str, parent: Path, train_path: Path, selection_path: Path,
-                      work_dir: Path, plan: dict, round_index: int) -> tuple[Path, dict]:
-    """调用未修改的 baselines.train；输出目录必须是本轮新目录。"""
-    root = package_root(task_id)
-    output = work_dir / "candidate"
-    if output.exists():
-        raise FileExistsError("候选目录已存在，不覆盖旧实验")
-    env = os.environ.copy()
-    env.update(PYTHONDONTWRITEBYTECODE="1", BASELINE_CPU_THREADS="1",
-               OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
-    command = [sys.executable, "-B", "-m", "baselines.train", "--profile", task_id,
-               "--train", str(train_path), "--validation", str(selection_path),
-               "--resume", str(parent), "--output", str(output),
-               "--stage-id", f"sdk-round-{round_index:02d}", "--epochs", str(plan["epochs"]),
-               "--learning-rate", str(plan["learning_rate"]),
-               "--batch-size", str(plan["batch_size"])]
-    timeout = int(os.environ.get("ZHIXUN_TRAIN_TIMEOUT", "600"))
-    result = subprocess.run(command, cwd=root, env=env, text=True, encoding="utf-8",
-                            capture_output=True, timeout=timeout, check=False)
-    if result.returncode:
-        raise RuntimeError(f"原训练器失败：{result.stderr[-1500:]}")
-    report = json.loads((output / "training.json").read_text(encoding="utf-8"))
-    checkpoint = output / "checkpoint.npz"
-    parent_sha = "sha256:" + hashlib.sha256(parent.read_bytes()).hexdigest()
-    child_sha = "sha256:" + hashlib.sha256(checkpoint.read_bytes()).hexdigest()
-    source_sha = {name: "sha256:" + hashlib.sha256((root / "baselines" / name).read_bytes()).hexdigest()
-                  for name in CODE_FILES}
-    profile_sha = "sha256:" + hashlib.sha256((root / "baselines" / "configs" /
-                                                f"{task_id}.json").read_bytes()).hexdigest()
-    parent_steps = load_model(task_id, str(parent)).meta["steps"]
-    parent_epochs = load_model(task_id, str(parent)).meta["epochs"]
-    if (report.get("parent_checkpoint_sha256") != parent_sha or
-            report.get("checkpoint_sha256") != child_sha or
-            report.get("profile") != task_id or
-            report.get("source_sha256") != source_sha or
-            report.get("profile_sha256") != profile_sha or
-            report.get("train_sha256") != "sha256:" + hashlib.sha256(train_path.read_bytes()).hexdigest() or
-            report.get("validation_sha256") != "sha256:" + hashlib.sha256(selection_path.read_bytes()).hexdigest() or
-            report.get("initial_steps") != parent_steps or
-            report.get("initial_epochs") != parent_epochs or
-            report.get("final_steps", 0) <= parent_steps or
-            report.get("final_epochs") != parent_epochs + plan["epochs"] or
-            report.get("learning_rate") != plan["learning_rate"] or
-            report.get("batch_size") != plan["batch_size"] or
-            not math.isfinite(report.get("training_seconds", float("nan")))):
-        raise ValueError("候选训练报告未证明真实续训")
-    if checkpoint.stat().st_size > 64 * 1024 * 1024:
-        raise ValueError("候选检查点超过 SDK 产物限制")
-    return output, report

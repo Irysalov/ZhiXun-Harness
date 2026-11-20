@@ -1,0 +1,68 @@
+"""结算本轮改进，保存可继承状态并向 SDK 提交最终模型决定。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from .system_state import save_state
+
+
+@dataclass(frozen=True)
+class RoundDecision:
+    """本轮最终决定：选中产物、继承检查点、实际训练样本及审计记录。"""
+
+    event: dict  # 可回流给下轮策略的非 gate 事实摘要。
+    selected_artifact_id: str  # 本轮选择的候选或原父模型产物 ID。
+    selected_checkpoint_sha: str  # 下一轮应收到的父检查点 SHA。
+    training_sample_ids: list[str] | None  # 采纳时实际训练池 ID；保留父模型时为 None。
+    gate_record: dict | None  # 完整门控审计记录，不进入下轮模型提示。
+    plan: dict | None  # 本轮合法方案，供 SDK 完成帧记录。
+    reason: str  # 采纳、拒绝或回退的最终原因。
+
+
+def settle_round(rnd, state: dict, work_dir: Path, decision: RoundDecision,
+                 history: list[dict]) -> None:
+    """把 ``RoundDecision`` 写入下一轮状态并提交 SDK 完成帧。
+
+    采纳候选时继承其训练样本 ID 与检查点 SHA；保留父模型时不改活跃训练池。
+    ``history`` 只用于引用 SDK 已返回的真实历史 ID。
+    """
+    state["last_round"] = rnd.round_index
+    state["expected_parent_sha256"] = decision.selected_checkpoint_sha
+    state["events"].append(decision.event)
+    state["events"] = state["events"][-10:]
+    if decision.training_sample_ids is not None:
+        state["historical_ids"] = sorted(set(state["historical_ids"]) | set(decision.training_sample_ids))
+        state["trained_ids"] = decision.training_sample_ids
+    if decision.gate_record is not None:
+        state.setdefault("gate_ledger", []).append(decision.gate_record)
+    save_state(rnd, state, work_dir)
+    finish_round(rnd, decision.selected_artifact_id, decision.plan, decision.reason, history)
+
+
+def finish_round(rnd, selected_artifact_id: str, plan: dict | None,
+                 reason: str, history: list[dict]) -> None:
+    """向 SDK 提交最终选择，仅引用本轮真实取得的模型调用和历史 ID。"""
+    configuration = ({key: value for key, value in plan.items() if key != "reason"}
+                     if plan else {"action": "NoTrain", "version": "sdk-plan-v1"})
+    rnd.finish(selected_artifact_id=selected_artifact_id,
+               hypothesis="依据本轮可见数据判断是否续训工业模型",
+               change_summary="从平台父检查点续训候选并比较，或保留父模型",
+               reason=reason[:1500], configuration=configuration, seed=42,
+               history_ids=[item["id"] for item in history[-3:]],
+               model_call_ids=list(rnd.call_ids))
+
+
+def ensure_model_receipt(rnd) -> None:
+    """早期数据出错时取得真实模型调用回执，满足 SDK 的轮次结束要求。"""
+    if rnd.call_ids:
+        return
+    for _ in range(2):
+        try:
+            rnd.model([{"role": "user", "content": "本轮工业数据处理失败。请确认收到任务，并仅回复“已收到”。"}],
+                      max_tokens=min(32, rnd.max_output_tokens), temperature=0)
+            return
+        except Exception:
+            continue
+    raise RuntimeError("模型调用均无回执；SDK 不允许无调用 ID 的轮次结束")

@@ -16,7 +16,7 @@ from contest_harness.predict import Sample, normalize_output
 from contest_harness.round import Round
 
 import contest_submission
-from zhixun_sdk.industrial import package_root
+from zhixun_sdk.industrial import package_root, predict_rows
 
 
 def _sha(raw: bytes) -> str:
@@ -34,7 +34,7 @@ class _Reader:
         self.queue = queue
 
     def readline(self):
-        return self.queue.get(timeout=120)
+        return self.queue.get(timeout=600)
 
 
 class _Writer:
@@ -81,14 +81,19 @@ class SimulatedPlatform:
     """每次只开放一轮：严格检查 RPC 序号、候选文件和完成引用。"""
 
     def __init__(self, task_id: str, train_snapshots: list[list[dict]], validation: list[dict],
-                 root: Path, *, model_action: str = "NoTrain"):
-        if task_id not in ("A", "B", "C") or model_action not in ("Train", "NoTrain", "InvalidPlan"):
+                 root: Path, *, model_action: str = "NoTrain", score_rows: list[dict] | None = None,
+                 train_rounds: tuple[int, ...] = ()):
+        if task_id not in ("A", "B", "C") or model_action not in ("Train", "NoTrain", "InvalidPlan", "Scheduled"):
             raise ValueError("模拟任务或模型响应模式无效")
         self.task_id = task_id
         self.train_snapshots = train_snapshots
         self.validation = validation
         self.root = Path(root)
         self.model_action = model_action
+        self.train_rounds = train_rounds
+        self.score_rows = score_rows or []
+        self.score_history = []
+        self._score_cache = {}
         self.root.mkdir(parents=True, exist_ok=False)
         self.artifacts = {}
         self.history = []
@@ -102,19 +107,25 @@ class SimulatedPlatform:
                       "predict_argv": ["python3", "/app/harness.py", "predict"]}
         self.artifacts[self.parent_id] = (_receipt(self.parent_id, first, descriptor), first)
 
-    def _measure(self, artifact_id: str, directory: Path) -> dict:
-        """使用 SDK 的输出形状检查和选手预测回调逐行测量。"""
+    def _measure(self, artifact_id: str, directory: Path, rows: list[dict] | None = None) -> dict:
+        """使用选手的工业模型预测代码与 SDK 输出形状检查来测量指定数据。"""
+        rows = self.validation if rows is None else rows
+        cache_key = (artifact_id, id(rows))
+        if cache_key in self._score_cache:
+            return self._score_cache[cache_key]
         config = json.loads((package_root(self.task_id) / "baselines" / "configs" /
                              f"{self.task_id}.json").read_text(encoding="utf-8"))
         prior = os.environ.get("CONTEST_ARTIFACT_PATH")
         os.environ["CONTEST_ARTIFACT_PATH"] = str(directory / "checkpoint.npz")
         try:
             context = {"dataset_key": self.task_id, "artifact_id": artifact_id}
-            outputs = []
-            for row in self.validation:
-                sample = Sample(config["task"], row["inputs"], context)
-                outputs.append(normalize_output(config["task"], contest_submission.predict(sample, directory)))
-            return _score(self.task_id, self.validation, outputs, config["classes"])
+            first = Sample(config["task"], rows[0]["inputs"], context)
+            normalize_output(config["task"], contest_submission.predict(first, directory))
+            raw = predict_rows(self.task_id, directory / "checkpoint.npz", rows)
+            outputs = [normalize_output(config["task"], item["outputs"]) for item in raw]
+            measured = _score(self.task_id, rows, outputs, config["classes"])
+            self._score_cache[cache_key] = measured
+            return measured
         finally:
             if prior is None:
                 os.environ.pop("CONTEST_ARTIFACT_PATH", None)
@@ -133,12 +144,20 @@ class SimulatedPlatform:
             content = "不是有效的方案 JSON"
         else:
             context = json.loads(user)
-            config = context["base_training"]
-            content = json.dumps({"action": self.model_action,
-                                  "reason": "模拟模型根据本轮可见证据形成的训练决定",
-                                  "epochs": 1, "learning_rate": config["learning_rate"],
-                                  "batch_size": config["batch_size"],
-                                  "pool_mode": "all-untrained", "history_mode": "full"}, ensure_ascii=False)
+            if "base_training" not in context:
+                content = json.dumps({"action": "NoTrain", "reason": "模拟模型修复了证据不足时的方案"},
+                                     ensure_ascii=False)
+            else:
+                config = context["base_training"]
+                action = ("Train" if context["round"] in self.train_rounds else "NoTrain"
+                          if self.model_action == "Scheduled" else self.model_action)
+                if context["evidence"]["supervised"]["level"] == "insufficient":
+                    action = "NoTrain"
+                content = json.dumps({"action": action,
+                                      "reason": "模拟模型根据本轮可见证据形成的训练决定",
+                                      "epochs": 1, "learning_rate": config["learning_rate"],
+                                      "batch_size": config["batch_size"],
+                                      "pool_mode": "all-untrained", "history_mode": "full"}, ensure_ascii=False)
         return {"type": "model_response", "id": frame["id"],
                 "call_id": f"mock-{len(self.history) + 1}-{frame['id']}",
                 "response": {"choices": [{"message": {"role": "assistant", "content": content}}]}}
@@ -188,6 +207,7 @@ class SimulatedPlatform:
         """下发本轮公开投影；收到 round_complete 和合法引用后才返回。"""
         if index != len(self.history) + 1:
             raise ValueError("不得跳过或重复下发轮次")
+        score_before = self._measure(self.parent_id, self.artifacts[self.parent_id][1], self.score_rows) if self.score_rows else None
         round_dir = self.root / f"round-{index:02d}"
         round_dir.mkdir()
         train_path, validation_path = round_dir / "train.jsonl", round_dir / "validation.jsonl"
@@ -246,7 +266,7 @@ class SimulatedPlatform:
         saved = None
         try:
             while True:
-                frame = json.loads(outbox.get(timeout=120))
+                frame = json.loads(outbox.get(timeout=600))
                 kind = frame.get("type")
                 if kind == "round_failed":
                     raise RuntimeError(f"选手轮次失败：{frame['detail']}")
@@ -260,6 +280,12 @@ class SimulatedPlatform:
                     if saved is not None:
                         self.saved_state = saved
                     self.parent_id = record["selected_artifact_id"]
+                    if self.score_rows:
+                        self.score_history.append({"round": index, "selected_artifact_id": self.parent_id,
+                                                   "before": score_before,
+                                                   "after": self._measure(self.parent_id,
+                                                                          self.artifacts[self.parent_id][1],
+                                                                          self.score_rows)})
                     self.history.append({"id": f"round-{index:02d}", "round_index": index,
                                          "selected_artifact_id": self.parent_id,
                                          "model_call_ids": record["model_call_ids"]})

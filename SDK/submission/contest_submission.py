@@ -1,7 +1,7 @@
 """官方 SDK 默认导入的选手模块；训练与预测都委托给智训引擎。"""
 
 from zhixun_sdk.industrial import predict_one
-from zhixun_sdk.workflow import run_round
+from zhixun_sdk.runner import run_round
 
 
 TASKS = ("classification", "regression")
