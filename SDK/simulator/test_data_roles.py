@@ -1,20 +1,34 @@
-"""验证新样本角色在累计重发、设备分组和时间间隔下不会泄漏。"""
+"""验证样本角色、公开投影核验及模拟宿主的模型调用边界。"""
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SDK_ROOT))
+sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.2"))
 sys.path.insert(0, str(SDK_ROOT / "submission"))
 
-from zhixun_sdk.data_roles import assign_structured_roles, split_round  # noqa: E402
+from simulator.host import (PYTRIO_MODEL_ID, PYTRIO_MODEL_IDS, SimulatedPlatform, baseline_fixture_root,
+                            source_manifest, verify_local_sources)  # noqa: E402
+from simulator.audit import RoundAudit  # noqa: E402
+from simulator.experiments import _group, load_public  # noqa: E402
+from simulator.run import prepare_snapshots  # noqa: E402
+from zhixun_sdk.data_roles import RoundData, assign_structured_roles, split_round  # noqa: E402
+from zhixun_sdk.industrial import FeatureCache, load_model, original_modules, predict_rows  # noqa: E402
+from zhixun_sdk.improver import request_plan  # noqa: E402
+from zhixun_sdk.monitoring import recent_reference_rows, supervised_window_rows  # noqa: E402
 from zhixun_sdk.platform_data import PublicData, receive_public  # noqa: E402
-from zhixun_sdk.system_state import digest  # noqa: E402
+from zhixun_sdk.strategy import build_context, rule_hint  # noqa: E402
+from zhixun_sdk.system_state import digest, save_state  # noqa: E402
+from zhixun_sdk.verifier import group_guard, local_gate, verify_candidate  # noqa: E402
 
 
 class DataRoleTests(unittest.TestCase):
@@ -25,7 +39,7 @@ class DataRoleTests(unittest.TestCase):
         rows = [{"id": f"sample-{index:02d}"} for index in range(20)]
         state = {}
         with patch.dict(os.environ, {}, clear=True):
-            divided = split_round("B", 2, "parent", state,
+            divided = split_round("B", 2, state,
                                   PublicData(rows, [], rows, rows), [])
         self.assertEqual(divided.role_summary["mode"], "stable-three-way")
         self.assertEqual((len(divided.training_rows), len(divided.monitor_rows),
@@ -40,11 +54,43 @@ class DataRoleTests(unittest.TestCase):
         rows = [{"id": f"sample-{index:02d}"} for index in range(20)]
         validation = [{"id": f"validation-{index}"} for index in range(4)]
         with patch.dict(os.environ, {"ZHIXUN_SPLIT_MODE": "fixed-validation"}):
-            divided = split_round("B", 2, "parent", {},
+            divided = split_round("B", 2, {},
                                   PublicData(rows, validation, rows, rows), [])
         self.assertEqual(divided.role_summary["mode"], "fixed-validation")
         self.assertEqual(len(divided.training_rows), len(rows))
         self.assertEqual((len(divided.selection_rows), len(divided.gate_rows)), (2, 2))
+
+    def test_first_batch_is_split_and_monitored(self):
+        """基线旧行不下发时，首轮全部 train 都是新到样本。"""
+        rows = [{"id": f"sample-{index:02d}"} for index in range(20)]
+        validation = [{"id": f"validation-{index}"} for index in range(4)]
+        with patch.dict(os.environ, {}, clear=True):
+            divided = split_round("B", 1, {},
+                                  PublicData(rows, validation, rows, rows), [])
+        self.assertEqual(len(divided.monitor_rows), 14)
+        self.assertEqual(len(divided.training_rows), 14)
+        self.assertEqual((len(divided.selection_rows), len(divided.gate_rows)), (3, 3))
+
+    def test_small_new_batch_does_not_borrow_old_validation(self):
+        """新批不足以形成留出集时，默认保留空集，不借用旧验证行。"""
+        rows = [{"id": f"sample-{index}"} for index in range(4)]
+        old_validation = [{"id": f"old-{index}"} for index in range(10)]
+        with patch.dict(os.environ, {}, clear=True):
+            divided = split_round("B", 1, {},
+                                  PublicData(rows, old_validation, rows, rows), [])
+        self.assertEqual((len(divided.selection_rows), len(divided.gate_rows)), (0, 0))
+        self.assertEqual(len(divided.monitor_rows), 4)
+
+    def test_simulator_first_round_excludes_baseline_train(self):
+        """模拟平台的首轮 train 只含第一批新行，不混入基线已训数据。"""
+        stream_dir = SDK_ROOT.parents[1] / "_datasets/processed/monitor-stream-v1"
+        snapshots, validation = prepare_snapshots("B", stream_dir, 2)
+        first_batch = {row["id"] for row in snapshots[0]}
+        baseline_ids = {row["id"] for row in load_public("B")[0]}
+        self.assertTrue(first_batch)
+        self.assertFalse(first_batch & baseline_ids)
+        self.assertLess(len(snapshots[0]), len(snapshots[1]))
+        self.assertEqual(validation, [])
 
     def test_b_temporal_boundaries_have_gaps(self):
         rows = [{"id": f"xjtu_Bearing1_5_s{number:06d}"} for number in range(1, 41)]
@@ -63,7 +109,7 @@ class DataRoleTests(unittest.TestCase):
         validation = [{"id": f"v{index}"} for index in range(4)]
         state = {}
         with patch.dict(os.environ, {"ZHIXUN_SPLIT_MODE": "structure-aware"}):
-            divided = split_round("C", 2, "parent", state,
+            divided = split_round("C", 2, state,
                                   PublicData(initial, validation, initial, initial), [])
             heldout = state["heldout_roles"].copy()
             self.assertTrue(divided.selection_rows and divided.gate_rows)
@@ -71,7 +117,7 @@ class DataRoleTests(unittest.TestCase):
             self.assertFalse(set(heldout) & {row["id"] for row in divided.pending_training_rows})
             later = [{"id": f"fd001_train_u{unit:04d}_c00003"} for unit in range(1, 11)]
             expanded = initial + later
-            divided = split_round("C", 3, "parent", state,
+            divided = split_round("C", 3, state,
                                   PublicData(expanded, validation, later, expanded), [])
         for row in later:
             unit = row["id"].split("_")[2][1:]
@@ -82,6 +128,32 @@ class DataRoleTests(unittest.TestCase):
         self.assertFalse(set(state["heldout_roles"]) & {row["id"] for row in divided.pending_training_rows})
         self.assertFalse({row["id"] for row in divided.selection_rows} &
                          {row["id"] for row in divided.gate_rows})
+
+    def test_ks_reference_uses_recent_arrivals_across_parent_changes(self):
+        """K-S 参考按到达轮次选择，不因父模型续训后训练池变化而改变。"""
+        rows = [{"id": f"round-{round_index}-{position}"}
+                for round_index in (1, 2, 4, 7) for position in range(3)]
+        first_seen = {row["id"]: int(row["id"].split("-")[1]) for row in rows}
+        reference, source = recent_reference_rows(rows, first_seen, 8, rows[:3])
+        self.assertEqual(source, "recent_arrivals")
+        self.assertEqual({first_seen[row["id"]] for row in reference}, {4, 7})
+        initial, source = recent_reference_rows(rows[:3], first_seen, 1, rows[:3])
+        self.assertEqual((initial, source), (rows[:3], "selection"))
+        first_reference, source = recent_reference_rows(rows, first_seen, 2, rows[:3])
+        self.assertEqual(source, "recent_arrivals")
+        self.assertEqual({first_seen[row["id"]] for row in first_reference}, {1})
+
+    def test_supervised_window_accumulates_only_current_parent_arrivals(self):
+        """小批次可跨三批组成监督样本；父模型晋升后旧批次不再计入。"""
+        rows = [{"id": f"round-{number}-{position}"}
+                for number in (1, 2, 3, 4, 5, 7) for position in range(11)]
+        first_seen = {row["id"]: int(row["id"].split("-")[1]) for row in rows}
+        window = supervised_window_rows(rows, first_seen, 7, 0)
+        self.assertEqual({first_seen[row["id"]] for row in window}, {4, 5, 7})
+        first_batch = supervised_window_rows(rows, first_seen, 1, 0)
+        self.assertEqual({first_seen[row["id"]] for row in first_batch}, {1})
+        after_promotion = supervised_window_rows(rows, first_seen, 7, 5)
+        self.assertEqual({first_seen[row["id"]] for row in after_promotion}, {7})
 
 
 class PublicProjectionTests(unittest.TestCase):
@@ -94,15 +166,450 @@ class PublicProjectionTests(unittest.TestCase):
         data = SimpleNamespace(training_rows=lambda: iter([train_row]),
                                validation_rows=lambda: iter([validation_row]))
         rnd = SimpleNamespace(dataset_key="B", round_index=2, data=data)
-        parent = SimpleNamespace(meta={"paths": ["x"]})
+        _, data_module = original_modules("B")
+        expected_paths, _ = data_module.flatten(train_row["inputs"])
+        parent = SimpleNamespace(meta={"paths": expected_paths})
         state = {"seen": {"train-1": digest(train_row)}, "validation_sha256": "old",
                  "historical_ids": [], "trained_ids": [], "first_seen": {}}
-        with patch("zhixun_sdk.platform_data.audit_rows", side_effect=lambda rows, *_: list(rows)):
-            public_data = receive_public(rnd, state, {}, parent)
+        with patch.object(data_module, "flatten", wraps=data_module.flatten) as flatten:
+            public_data = receive_public(rnd, state, {}, parent, include_validation=True)
+        self.assertEqual(flatten.call_count, 1, "未变化的旧训练行不应再次展开特征")
         self.assertEqual((public_data.training_rows, public_data.validation_rows,
                           public_data.newly_arrived_rows, public_data.pending_training_rows),
                          ([train_row], [validation_row], [], [train_row]))
         self.assertEqual(state["validation_sha256"], digest([validation_row]))
+
+        changed_row = {**train_row, "answer": 3}
+        changed_data = SimpleNamespace(training_rows=lambda: iter([changed_row]),
+                                       validation_rows=lambda: iter([validation_row]))
+        changed_round = SimpleNamespace(dataset_key="B", round_index=2, data=changed_data)
+        with self.assertRaisesRegex(ValueError, "删除或修改"):
+            receive_public(changed_round, state, {}, parent, include_validation=True)
+
+    def test_default_projection_does_not_read_validation(self):
+        """正式默认路径即使提供验证接口，也不读取其未知来源样本。"""
+        train_row = {"id": "new-1", "inputs": {"x": 1}, "answer": 1}
+        data = SimpleNamespace(training_rows=lambda: iter([train_row]),
+                               validation_rows=lambda: (_ for _ in ()).throw(AssertionError("不应读取 validation")))
+        rnd = SimpleNamespace(dataset_key="B", round_index=1, data=data)
+        _, data_module = original_modules("B")
+        expected_paths, _ = data_module.flatten(train_row["inputs"])
+        parent = SimpleNamespace(meta={"paths": expected_paths})
+        state = {"seen": {}, "historical_ids": [], "trained_ids": [], "first_seen": {}}
+        public_data = receive_public(rnd, state, {}, parent)
+        self.assertEqual(public_data.validation_rows, [])
+        self.assertIsNone(state["validation_sha256"])
+
+    def test_cached_features_match_original_prediction(self):
+        """同一样本重复预测只展开一次，结果与未缓存的预测完全一致。"""
+        baseline_root = baseline_fixture_root("B")
+        checkpoint = baseline_root / "checkpoint.npz"
+        with (baseline_root / "public" / "validation.jsonl").open(encoding="utf-8") as stream:
+            original_row = json.loads(next(line for line in stream if line.strip()))
+        row = {key: original_row[key] for key in ("id", "inputs", "answer")}
+        feature_cache = FeatureCache(load_model("B", str(checkpoint)).meta["paths"])
+        _, data_module = original_modules("B")
+        with patch.object(data_module, "flatten", wraps=data_module.flatten) as flatten:
+            first = predict_rows("B", checkpoint, [row], feature_cache)
+            repeated = predict_rows("B", checkpoint, [row], feature_cache)
+            self.assertEqual(flatten.call_count, 1)
+            original = predict_rows("B", checkpoint, [row])
+        self.assertEqual(first, repeated)
+        self.assertEqual(first, original)
+
+
+class SimulatedModelTests(unittest.TestCase):
+    """只验证模拟宿主对真实模型请求的封装，不触发网络调用。"""
+
+    def test_fallback_message_without_system_prompt_is_accepted(self):
+        """早期错误的保留路径只发送 user 消息，宿主仍须返回调用回执。"""
+        platform = object.__new__(SimulatedPlatform)
+        platform.model_action = "NoTrain"
+        platform.history = []
+        frame = {"type": "model_request", "id": 1,
+                 "messages": [{"role": "user", "content": "本轮工业数据处理失败。"}]}
+        reply = platform._model(frame, {})
+        self.assertEqual(reply["call_id"], "mock-1-1")
+        self.assertEqual(reply["response"]["choices"][0]["message"]["content"], "已收到")
+
+    def test_pytrio_reply_binds_prompt_and_keeps_provider_id(self):
+        """两种模型都只附加一次官方提示，并保留可追溯调用号。"""
+        platform = object.__new__(SimulatedPlatform)
+        frame = {"type": "model_request", "id": 2,
+                 "messages": [{"role": "system", "content": "选手规则"},
+                              {"role": "user", "content": "本轮证据"}],
+                 "max_tokens": 32, "temperature": 0}
+        start = {"prompt": "官方任务", "run_id": "local", "dataset_key": "A"}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self):
+                return b'{"id":"request-1","choices":[{"message":{"role":"assistant","content":"{}"}}]}'
+
+        with patch.dict(os.environ, {"PYTRIO_API_KEY": "test-only-key"}):
+            with patch("simulator.host.urllib.request.urlopen", return_value=FakeResponse()) as urlopen:
+                for model_id in PYTRIO_MODEL_IDS:
+                    with self.subTest(model_id=model_id):
+                        platform.model_name = model_id
+                        reply = platform._pytrio_response(frame, start)
+                        sent = json.loads(urlopen.call_args.args[0].data)
+                        self.assertEqual(sent["model"], model_id)
+                        self.assertEqual(sent["messages"][0]["content"].count("官方任务"), 1)
+                        self.assertTrue(sent["messages"][0]["content"].endswith("选手规则"))
+                        self.assertEqual(sent["messages"][1]["content"], "本轮证据")
+                        self.assertEqual(reply["call_id"], "pytrio-request-1")
+
+    def test_pytrio_model_selection_is_limited_to_allowed_ids(self):
+        """启动参数确定 SDK 所见模型名，模拟回复不能误用真实模型参数。"""
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            with patch.dict(os.environ, {"PYTRIO_API_KEY": "test-only-key"}):
+                platform = SimulatedPlatform("A", [], [], Path(temporary) / "platform",
+                                             model_action="PyTRiO", model_id="Qwen/Qwen3.5-4B")
+                self.assertEqual(platform.model_name, "Qwen/Qwen3.5-4B")
+                with self.assertRaisesRegex(ValueError, "允许的 PyTRiO 列表"):
+                    SimulatedPlatform("A", [], [], Path(temporary) / "invalid",
+                                      model_action="PyTRiO", model_id="unlisted/model")
+            with self.assertRaisesRegex(ValueError, "仅真实 PyTRiO 模式"):
+                SimulatedPlatform("A", [], [], Path(temporary) / "mock",
+                                  model_action="NoTrain", model_id=PYTRIO_MODEL_ID)
+
+
+class LocalAuditTests(unittest.TestCase):
+    """逐轮审阅只观察模拟运行，不能改变平台确认或模型选择。"""
+
+    @staticmethod
+    def _public_rows(task: str) -> tuple[list[dict], list[dict]]:
+        """首轮只下发第一批新行，默认没有基线旧验证投影。"""
+        stream_dir = SDK_ROOT.parents[1] / "_datasets/processed/monitor-stream-v1"
+        snapshots, validation = prepare_snapshots(task, stream_dir, 1)
+        return snapshots[0], validation
+
+    def test_no_train_round_produces_readable_and_structured_audit(self):
+        """真实 SDK 帧走完后，平台确认和模型保留分别写入报告。"""
+        train, validation = self._public_rows("A")
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            root = Path(temporary) / "platform"
+            platform = SimulatedPlatform("A", [train], validation, root, model_action="NoTrain")
+            with patch.dict(os.environ, {"PYTRIO_API_KEY": "test-only-secret"}):
+                result = platform.run_round(1)
+            logs = root / "round-01" / "logs"
+            summary = json.loads((logs / "summary.json").read_text(encoding="utf-8"))
+            review = (logs / "review.md").read_text(encoding="utf-8")
+            events = (logs / "events.jsonl").read_text(encoding="utf-8")
+            self.assertEqual(result["selected_artifact_id"], "baseline")
+            self.assertEqual(summary["platform_status"], "confirmed")
+            self.assertEqual(summary["model_action"], "NoTrain")
+            self.assertEqual(summary["decision"]["result"], "保留父模型")
+            self.assertGreater(summary["monitoring"]["monitor_rows"], 0)
+            self.assertEqual(summary["model_replies"][0]["purpose"], "首次方案")
+            self.assertEqual(summary["plan_audit"]["attempts"][0]["validation"], "accepted")
+            state = json.loads((root / "round-01" / "saved_state" / "zhixun_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["plan_traces"][0]["attempts"][0]["call_id"], "mock-1-1")
+            transcript = json.loads((logs / summary["model_replies"][0]["file"]).read_text(encoding="utf-8"))
+            self.assertIn('"action": "NoTrain"',
+                          transcript["response"]["choices"][0]["message"]["content"])
+            self.assertIn("本轮新增", review)
+            self.assertIn("## 模型回复", review)
+            self.assertIn("model_calls/001.md", review)
+            readable_reply = (logs / summary["model_replies"][0]["readable_file"]).read_text(encoding="utf-8")
+            self.assertIn('"action": "NoTrain"', readable_reply)
+            self.assertNotIn("决定依据：本轮不训练", review)
+            self.assertIn("本轮及历史新数据留出", review)
+            self.assertIn("保留父模型", (root / "review.md").read_text(encoding="utf-8"))
+            self.assertNotIn("test-only-secret", events + review)
+            self.assertNotIn("test-only-secret", json.dumps(transcript, ensure_ascii=False))
+            self.assertNotIn("官方任务", events)
+
+    def test_invalid_plan_keeps_both_raw_replies(self):
+        """首次无效回复和格式修复回复逐次保存，最终方案仍显示为无。"""
+        train, validation = self._public_rows("A")
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            root = Path(temporary) / "platform"
+            platform = SimulatedPlatform("A", [train], validation, root, model_action="InvalidPlan")
+            platform.run_round(1)
+            logs = root / "round-01" / "logs"
+            summary = json.loads((logs / "summary.json").read_text(encoding="utf-8"))
+            self.assertIsNone(summary["plan"])
+            self.assertEqual([item["purpose"] for item in summary["model_replies"]],
+                             ["首次方案", "格式修复"])
+            self.assertEqual(len(summary["model_call_ids"]), 2)
+            self.assertEqual([item["validation"] for item in summary["plan_audit"]["attempts"]],
+                             ["rejected", "rejected"])
+            for item in summary["model_replies"]:
+                transcript = json.loads((logs / item["file"]).read_text(encoding="utf-8"))
+                self.assertEqual(transcript["response"]["choices"][0]["message"]["content"],
+                                 "不是有效的方案 JSON")
+                self.assertIn("不是有效的方案 JSON",
+                              (logs / item["readable_file"]).read_text(encoding="utf-8"))
+
+    def test_model_reply_files_redact_environment_key(self):
+        """模型正文或失败信息回显密钥时，所有审阅文件都只能包含遮蔽文本。"""
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            logs = Path(temporary) / "logs"
+            audit = RoundAudit(logs, task="A", round_index=1, model_name="mock",
+                               model_action="NoTrain", parent_artifact_id="baseline",
+                               cumulative_rows=1, newly_visible_rows=1, validation_rows=1)
+            with patch.dict(os.environ, {"PYTRIO_API_KEY": "test-only-secret"}):
+                audit.model_request({"id": 1, "messages": [{"role": "user", "content": "测试"}]})
+                audit.model_response({"id": 1, "call_id": "mock-call",
+                                      "response": {"choices": [{"message": {"content": "test-only-secret"}}]}})
+                audit.save(audit.failed(RuntimeError("test-only-secret unavailable")))
+            for path in logs.rglob("*"):
+                if path.is_file():
+                    self.assertNotIn("test-only-secret", path.read_text(encoding="utf-8"))
+
+    def test_audit_write_error_does_not_change_round_decision(self):
+        """本地磁盘日志异常时，SDK 的 round_ack 和父模型保留仍正常完成。"""
+        train, validation = self._public_rows("A")
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            platform = SimulatedPlatform("A", [train], validation, Path(temporary) / "platform",
+                                         model_action="NoTrain")
+            with patch("simulator.host.RoundAudit.save", side_effect=OSError("audit unavailable")):
+                result = platform.run_round(1)
+            self.assertEqual(result["selected_artifact_id"], "baseline")
+            self.assertEqual(platform.history[0]["selected_artifact_id"], "baseline")
+
+    def test_failed_round_keeps_error_log_without_exposing_key(self):
+        """模拟模型调用失败时，审阅日志保存原因且不泄露环境密钥。"""
+        train, validation = self._public_rows("A")
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            root = Path(temporary) / "platform"
+            platform = SimulatedPlatform("A", [train], validation, root, model_action="NoTrain")
+            with patch.dict(os.environ, {"PYTRIO_API_KEY": "test-only-secret"}):
+                with patch.object(platform, "_model", side_effect=RuntimeError("test-only-secret unavailable")):
+                    with self.assertRaisesRegex(RuntimeError, "test-only-secret unavailable"):
+                        platform.run_round(1)
+            summary_text = (root / "round-01" / "logs" / "summary.json").read_text(encoding="utf-8")
+            summary = json.loads(summary_text)
+            self.assertEqual(summary["platform_status"], "failed")
+            self.assertEqual(summary["error"]["type"], "RuntimeError")
+            self.assertNotIn("test-only-secret", summary_text)
+            self.assertEqual(platform.parent_id, "baseline")
+
+    def test_gate_rejection_keeps_parent_after_platform_confirmation(self):
+        """候选已上传但开发 gate 拒绝时，审阅报告明确记录两种不同结果。"""
+        train, validation = self._public_rows("B")
+        arrivals = [{"id": f"audit-new-{index}", "inputs": row["inputs"], "answer": row["answer"]}
+                    for index, row in enumerate(train[:50])]
+        rejected_gate = {"accepted": False, "metric": "rmse", "parent": 1.0,
+                         "candidate": 2.0, "gain": -1.0,
+                         "forgotten_classes": [], "reason": "测试门控拒绝"}
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            root = Path(temporary) / "platform"
+            platform = SimulatedPlatform("B", [train, train + arrivals], validation, root,
+                                         model_action="Train")
+            platform.run_round(1)
+            parent_before_second_round = platform.parent_id  # 首轮也可能采纳候选，第二轮应保留其真实父模型。
+            with patch("zhixun_sdk.verifier.local_gate", return_value=rejected_gate):
+                result = platform.run_round(2)
+            summary = json.loads((root / "round-02" / "logs" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["selected_artifact_id"], parent_before_second_round)
+            self.assertEqual(summary["platform_status"], "confirmed")
+            self.assertEqual(summary["decision"]["result"], "保留父模型")
+            self.assertFalse(summary["gate"]["local"]["accepted"])
+            self.assertIsNotNone(summary["gate"]["candidate_artifact_id"])
+            self.assertIsNotNone(summary["training"])
+
+
+class SourceIdentityTests(unittest.TestCase):
+    """本地运行必须能指出实际源码，并在混用项目副本时提前拒绝。"""
+
+    def test_current_sources_have_a_reproducible_fingerprint(self):
+        """清单记录选手入口与源码哈希，不依赖全局 PYTHONPATH。"""
+        loaded = verify_local_sources(SDK_ROOT)
+        manifest = source_manifest()
+        self.assertEqual(manifest["loaded_modules"], loaded)
+        self.assertEqual(Path(manifest["sdk_root"]), SDK_ROOT)
+        self.assertIn("submission/contest_submission.py", manifest["source_sha256"])
+        self.assertIn("simulator/host.py", manifest["source_sha256"])
+        self.assertEqual(len(manifest["source_fingerprint"]), 64)
+
+    def test_wrong_workspace_root_is_rejected(self):
+        """误从原项目启动脚本时，显式工作区路径能立即发现错误。"""
+        with self.assertRaisesRegex(RuntimeError, "错误的 SDK 副本"):
+            verify_local_sources(SDK_ROOT.parent / "other-sdk")
+
+    def test_foreign_submission_module_is_rejected(self):
+        """即使入口正确，也不能从旧项目导入选手实现。"""
+        foreign_file = SDK_ROOT.parent / "other-sdk" / "submission" / "contest_submission.py"
+        with patch("simulator.host.contest_submission.__file__", str(foreign_file)):
+            with self.assertRaisesRegex(RuntimeError, "contest_submission 从另一份项目加载"):
+                verify_local_sources(SDK_ROOT)
+
+
+class StrategyIsolationTests(unittest.TestCase):
+    """旧状态也必须先过滤，才能进入后续轮次的模型提示。"""
+
+    def test_gate_result_in_old_event_is_absent_from_model_context(self):
+        """门控结论、理由和数值均不属于可回流的历史经验。"""
+        previous_event = {"round": 1, "parent_sha256": "old-parent", "new_rows": 30,
+                          "supervised_level": "warning", "ks_alarm": True,
+                          "plan": {"action": "Train", "reason": "监测到性能下降"},
+                          "selection_gain": -0.2, "decision": "Keep",
+                          "reason": "GATE_PRIVATE_RESULT", "gate_metrics": {"rmse": 12345}}
+        evidence = {"supervised": {"level": "insufficient"},
+                    "input_ks": {"is_drift": False}, "parent_sha256": "current-parent"}
+        context = build_context(SimpleNamespace(dataset_key="B", round_index=2), evidence,
+                                [previous_event], {"learning_rate": 0.001, "batch_size": 32})
+        visible = context["recent_experience"][0]
+        self.assertEqual(set(visible), {"round", "new_rows", "supervised_level", "ks_alarm",
+                                        "plan", "selection_gain"})
+        self.assertNotIn("GATE_PRIVATE_RESULT", json.dumps(context, ensure_ascii=False))
+        self.assertNotIn("12345", json.dumps(context, ensure_ascii=False))
+
+    def test_inherited_state_redacts_local_api_key(self):
+        """方案原文即使回显本地密钥，也不能把密钥带进下一轮状态。"""
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            work_dir = Path(temporary)
+
+            def state_workspace(path):
+                """模拟 SDK 为本轮状态建立可写副本目录。"""
+                path.mkdir(parents=True)
+                return path
+
+            rnd = SimpleNamespace(state_workspace=state_workspace, save_state=lambda path: None)
+            state = {"plan_traces": [{"raw_text": "local-test-secret"}],
+                     "events": [{"reason": "local-test-secret"}]}
+            with patch.dict(os.environ, {"PYTRIO_API_KEY": "local-test-secret"}):
+                save_state(rnd, state, work_dir)
+            stored = (work_dir / "state" / "zhixun_state.json").read_text(encoding="utf-8")
+            self.assertNotIn("local-test-secret", stored)
+            self.assertIn("[已隐藏密钥]", stored)
+
+    def test_ks_alarm_alone_does_not_trigger_training(self):
+        """高频 K-S 报警只辅助诊断；固定规则等待监督退化重复或严重。"""
+        current = {"supervised": {"level": "drift", "severe": False},
+                   "input_ks": {"is_drift": True}, "parent_sha256": "parent"}
+        self.assertTrue(rule_hint(current, []).startswith("NoTrain"))
+        history = [{"supervised_level": "warning", "parent_sha256": "parent"}]
+        self.assertTrue(rule_hint(current, history).startswith("Train"))
+
+    def test_failed_repair_keeps_first_reply_in_plan_trace(self):
+        """修复调用失败后仍保存首次原文及其真实调用号。"""
+        attempts = []  # 测试用调用顺序，用于让第二次模型请求发生确定性超时。
+
+        def model(messages, **kwargs):
+            """第一次返回非法方案，第二次模拟模型网关异常。"""
+            attempts.append(messages)
+            if len(attempts) == 2:
+                raise TimeoutError("repair timeout")
+            return SimpleNamespace(text="非法方案", call_id="real-call-1")
+
+        rnd = SimpleNamespace(model=model, model_name="mock", dataset_key="B",
+                              round_index=2, max_output_tokens=1024,
+                              frame={"prompt_version": "test-v1"})
+        round_evidence = {"new_rows": 30, "supervised": {"level": "safe"},
+                          "input_ks": {"is_drift": False}, "parent_sha256": "parent"}
+        result = request_plan(rnd, round_evidence, [],
+                              {"learning_rate": .001, "batch_size": 32})
+        self.assertIsNone(result.plan)
+        self.assertEqual(result.trace["attempts"][0]["raw_text"], "非法方案")
+        self.assertEqual(result.trace["attempts"][0]["call_id"], "real-call-1")
+        self.assertEqual(result.trace["attempts"][1]["validation"], "call_failed")
+
+
+class GateCalibrationTests(unittest.TestCase):
+    """检验等权设备收益能识别被总体 RMSE 掩盖的退化。"""
+
+    def test_default_gate_does_not_use_unknown_platform_validation(self):
+        """默认模式只凭新数据 gate 晋升，平台返回的相反分数只供留档。"""
+        labels = [f"gas-{index}" for index in range(6)]
+        gate_rows = [{"id": f"new-{index}", "answer": labels[index // 2]}
+                     for index in range(12)]
+        parent_checkpoint = Path("parent.npz")
+        candidate_checkpoint = Path("candidate.npz")
+        candidate = SimpleNamespace(directory=Path("candidate"), checkpoint=candidate_checkpoint,
+                                    training_report={"training_seconds": 1},
+                                    pool_summary={"training_ids": ["new-train"]},
+                                    pool_sha256="sha256:test")
+        round_data = RoundData([], [], [], [], gate_rows,
+                               {"mode": "stable-three-way", "selection": 2, "gate": 12})
+        rnd = SimpleNamespace(dataset_key="A", wall_seconds=600,
+                              frame={"current_validation": {"metrics": {"macro_f1": 1.0}}},
+                              submit_candidate=lambda *args, **kwargs: {
+                                  "artifact_id": "candidate", "summary": {"metrics": {"macro_f1": 0.0}}})
+
+        def predict_for_gate(task_id, checkpoint, rows, feature_cache):
+            """候选对新数据全部预测正确，父模型逐类预测错误。"""
+            return [{"outputs": [{"label": label, "score": float(label ==
+                        (row["answer"] if checkpoint == candidate_checkpoint else
+                         labels[(labels.index(row["answer"]) + 1) % len(labels)]))}
+                        for label in labels]} for row in rows]
+
+        with patch("zhixun_sdk.verifier.predict_rows", side_effect=predict_for_gate):
+            result = verify_candidate(rnd, candidate, round_data, parent_checkpoint,
+                                      {"classes": labels, "seed": 42},
+                                      {"action": "Train", "reason": "测试"}, "sha256:parent", [])
+        self.assertTrue(result.accepted)
+        self.assertEqual(result.platform_result["status"], "record_only")
+        self.assertEqual(result.platform_result["candidate"], 0.0)
+
+    def test_bearing_macro_guard_rejects_large_group_masking_small_group(self):
+        """大轴承改善而小轴承退化时，总体收益不能替代等权组收益。"""
+        rows = [{"id": f"xjtu_Bearing1_4_s{index:06d}", "answer": 0} for index in range(20)]
+        rows += [{"id": f"xjtu_Bearing3_4_s{index:06d}", "answer": 0} for index in range(100)]
+        parent = [{"outputs": {"value": 10}} for _ in rows]
+        candidate = [{"outputs": {"value": 12 if index < 20 else 8}}
+                     for index in range(len(rows))]
+        result = group_guard("B", rows, parent, candidate)
+        self.assertFalse(result["accepted"])
+        self.assertAlmostEqual(result["group_macro_gain"], 0)
+
+    def test_group_guard_rejects_severe_loss_despite_positive_mean(self):
+        """两组收益不能抵消另一根轴承超过一成的退化。"""
+        rows = [{"id": f"xjtu_Bearing{bearing}_4_s{index:06d}", "answer": 0}
+                for bearing in (1, 2, 3) for index in range(20)]
+        parent = [{"outputs": {"value": 10}} for _ in rows]
+        candidate = [{"outputs": {"value": 8 if index < 40 else 12}}
+                     for index in range(len(rows))]
+        result = group_guard("B", rows, parent, candidate)
+        self.assertGreater(result["group_macro_gain"], .01)
+        self.assertFalse(result["accepted"])
+        self.assertAlmostEqual(result["worst_group_gain"], -.2)
+
+    def test_group_guard_uses_all_available_conditions(self):
+        """C 的不同 FD 工况都改善时，等权检查应放行。"""
+        rows = [{"id": f"fd{condition:03d}_train_u0001_c{cycle:05d}", "answer": 0}
+                for condition in (1, 2) for cycle in range(20)]
+        parent = [{"outputs": {"value": 10}} for _ in rows]
+        candidate = [{"outputs": {"value": 9}} for _ in rows]
+        result = group_guard("C", rows, parent, candidate)
+        self.assertTrue(result["accepted"])
+        self.assertAlmostEqual(result["group_macro_gain"], .1)
+
+    def test_regression_gate_requires_material_gain(self):
+        """低于百分之一的 RMSE 收益不足以单独晋升回归候选。"""
+        rows = [{"id": f"sample-{index}", "answer": 0} for index in range(30)]
+        parent = [{"outputs": {"value": 10}} for _ in rows]
+        small_gain = [{"outputs": {"value": 9.95}} for _ in rows]
+        result = local_gate("B", rows, parent, small_gain, [], {"training_seconds": 1}, 600)
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["required_gain"], .01)
+
+    def test_opaque_group_ids_do_not_block_aggregate_gate(self):
+        """隐藏任务若不暴露设备编号，分组检查明确记为不可用。"""
+        rows = [{"id": f"private-{index}", "answer": 0} for index in range(40)]
+        outputs = [{"outputs": {"value": 10}} for _ in rows]
+        result = group_guard("B", rows, outputs, outputs)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertTrue(result["accepted"])
+
+    def test_rotated_scoring_groups_are_disjoint(self):
+        """轮换评分组不与其他评分组或本轮可下发数据共享来源。"""
+        for task in ("A", "B", "C"):
+            # 每组先由完整来源构成，比较时只读取评分组的来源键。
+            scoring_groups = []
+            for score_fold in (0, 1):
+                _, _, available, scoring = load_public(task, score_fold)
+                selected = {_group(task, row) for row in scoring}
+                self.assertFalse(selected & {_group(task, row) for row in available})
+                scoring_groups.append(selected)
+            self.assertFalse(scoring_groups[0] & scoring_groups[1])
 
 
 if __name__ == "__main__":

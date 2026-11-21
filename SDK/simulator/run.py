@@ -14,8 +14,8 @@ sys.path.insert(0, str(SDK_ROOT))
 sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.2"))
 sys.path.insert(0, str(SDK_ROOT / "submission"))
 
-from simulator.host import SimulatedPlatform  # noqa: E402
-from zhixun_sdk.industrial import package_root  # noqa: E402
+from simulator.host import (PYTRIO_MODEL_IDS, SimulatedPlatform, baseline_fixture_root,
+                            verify_local_sources)  # noqa: E402
 
 
 def _rows(path: Path) -> list[dict]:
@@ -28,19 +28,16 @@ def _rows(path: Path) -> list[dict]:
 
 
 def prepare_snapshots(task_id: str, stream_dir: Path, rounds: int):
-    """合并官方包原公开 train 与本轮已到达新行；未来轮文件只由宿主读取。"""
-    root = package_root(task_id)
-    initial = _rows(root / "public" / "train.jsonl")
-    validation = _rows(root / "public" / "validation.jsonl")
+    """只用累计新批构造平台 train；基线旧行仅用于核对来源不重叠。"""
+    root = baseline_fixture_root(task_id)
+    baseline_ids = {row["id"] for row in _rows(root / "public" / "train.jsonl")}
+    validation = []  # 默认模拟不下发基线旧 validation。
     snapshots = []
     for index in range(1, rounds + 1):
         arrived = _rows(stream_dir / task_id / f"round-{index:02d}.jsonl")
-        by_id = {row["id"]: row for row in initial}
-        for row in arrived:
-            if row["id"] in by_id:
-                raise ValueError("模拟新增行与原 train ID 重叠")
-            by_id[row["id"]] = row
-        snapshots.append(list(by_id.values()))
+        if baseline_ids & {row["id"] for row in arrived}:
+            raise ValueError("模拟新批与基线已训样本 ID 重叠")
+        snapshots.append(arrived)
     return snapshots, validation
 
 
@@ -49,19 +46,29 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", choices=("A", "B", "C"), required=True)
     parser.add_argument("--rounds", type=int, default=2)
-    parser.add_argument("--model-action", choices=("Train", "NoTrain", "InvalidPlan"), default="NoTrain")
+    parser.add_argument("--model-action", choices=("Train", "NoTrain", "InvalidPlan", "PyTRiO"),
+                        default="NoTrain")
+    parser.add_argument("--model-id", choices=PYTRIO_MODEL_IDS,
+                        help="PyTRiO 模式使用的模型；默认 Qwen/Qwen3.8-27B")
     parser.add_argument("--stream-dir", type=Path,
                         default=SDK_ROOT.parents[1] / "_datasets/processed/monitor-stream-v1")
     parser.add_argument("--output-root", type=Path, default=SDK_ROOT / "simulator/runs")
+    parser.add_argument("--expected-sdk-root", type=Path,
+                        help="当前工作区的 SDK 目录；启动了另一份项目时立即报错")
     args = parser.parse_args()
+    module_paths = verify_local_sources(args.expected_sdk_root)
+    print(f"当前 SDK：{SDK_ROOT.resolve()}；选手入口：{module_paths['contest_submission']}", flush=True)
     if not 1 <= args.rounds <= 10:
         parser.error("--rounds 必须在 1..10")
+    if args.model_id and args.model_action != "PyTRiO":
+        parser.error("--model-id 仅适用于 --model-action PyTRiO")
     snapshots, validation = prepare_snapshots(args.task, args.stream_dir, args.rounds)
     args.output_root.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix=f"{args.task}-{args.model_action.lower()}-", dir=args.output_root))
     # SimulatedPlatform 要求新目录，实际运行组放在空根目录下的 session 子目录。
     platform = SimulatedPlatform(args.task, snapshots, validation, root / "session",
-                                 model_action=args.model_action)
+                                 model_action=args.model_action, model_id=args.model_id)
+    print(f"本轮绑定模型：{platform.model_name}", flush=True)
     for index in range(1, args.rounds + 1):
         result = platform.run_round(index)
         print(json.dumps({"round": index, "selected_artifact_id": result["selected_artifact_id"],

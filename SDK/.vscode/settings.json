@@ -1,0 +1,6 @@
+{
+  "python.analysis.extraPaths": [
+    "./submission",
+    "./contest-harness-sdk-1.0.2"
+  ]
+}

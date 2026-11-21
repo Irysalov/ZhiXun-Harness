@@ -9,8 +9,8 @@ import tempfile
 from .experience import make_event, selection_gain
 from .improver import request_plan
 from .industrial import load_model, predict_rows, profile, verify_parent_code
-from .data_roles import split_round
-from .monitoring import evidence
+from .data_roles import DEFAULT_MODE, split_round
+from .monitoring import evidence, recent_reference_rows, supervised_window_rows
 from .platform_data import receive_public
 from .successor import RoundDecision, ensure_model_receipt, finish_round, settle_round
 from .system_state import digest, read_state
@@ -38,6 +38,7 @@ def run_round(rnd) -> None:
     history = []  # SDK 返回的真实历史条目，finish 只引用已取得的 ID。
     round_evidence = None  # 父模型在更新前得到的非 gate 监测证据。
     plan = None  # Improver 校验后的 Train/NoTrain 方案。
+    plan_trace = None  # 原始回复与校验结果，只随审计状态继承。
     finalizing = False  # 状态保存或 finish 已开始后，异常必须交给 SDK 处理。
     parent_sha = rnd.parent.checkpoint_sha256  # 本轮父检查点的身份，候选拒绝时必须原样继承。
     try:
@@ -50,27 +51,41 @@ def run_round(rnd) -> None:
             raise ValueError("父模型任务类型与 SDK 合同不符")
         history = rnd.history()
         # public_data 保留累计投影；round_data 再锁定行的训练、监测和留出角色。
-        public_data = receive_public(rnd, state, task_config, parent_model)
-        round_data = split_round(rnd.dataset_key, rnd.round_index, parent_sha,
+        split_mode = os.environ.get("ZHIXUN_SPLIT_MODE", DEFAULT_MODE)  # 仅显式旧验证分支读取平台 validation。
+        public_data = receive_public(rnd, state, task_config, parent_model,
+                                     include_validation=split_mode == "fixed-validation")
+        round_data = split_round(rnd.dataset_key, rnd.round_index,
                                  state, public_data, task_config["classes"])
-        parent_trained_ids = set(state["trained_ids"])
-        # K-S 参考优先使用当前父模型实际训过的行；首轮没有记录时退到 selection。
-        reference_rows = ([row for row in round_data.training_rows if row["id"] in parent_trained_ids]
-                          or round_data.selection_rows)
+        feature_cache = public_data.feature_cache  # 本轮审核得到的特征缓存，不写入继承状态。
+        # K-S 对比近期两个已到达批次，不随父模型是否晋升改变参考样本的来源。
+        reference_rows, reference_source = recent_reference_rows(
+            round_data.training_rows, state["first_seen"], rnd.round_index,
+            round_data.selection_rows)
+        # 监督窗口只汇总当前父模型上线后最近三个已到达批次的训练角色行。
+        performance_rows = (supervised_window_rows(
+            round_data.training_rows, state["first_seen"], rnd.round_index,
+            state.get("parent_start_round", 0)) if round_data.monitor_rows else [])
+        # 审核过但本轮不会参与预测或 K-S 参考的旧行不再占用缓存。
+        needed_feature_ids = {row["id"] for rows in (round_data.monitor_rows,
+                              round_data.selection_rows, round_data.gate_rows,
+                              reference_rows, performance_rows) for row in rows}
+        feature_cache.retain(needed_feature_ids)
         round_evidence = evidence(rnd.dataset_key, round_data.monitor_rows, reference_rows,
                                   round_data.selection_rows, parent_checkpoint,
-                                  task_config["classes"], predict_rows)
+                                  task_config["classes"], predict_rows, feature_cache,
+                                  reference_source, performance_rows)
         round_evidence["parent_sha256"] = parent_sha
         round_evidence["data_roles"] = round_data.role_summary
         # plan_result 同时包含合法方案和平台模型调用回执；非法方案也要完成保留决定。
         plan_result = request_plan(rnd, round_evidence, state["events"], task_config)
         plan = plan_result.plan
+        plan_trace = plan_result.trace
         if plan is None:
             reason = f"模型方案格式或边界不合法：{plan_result.call_reference}"
             event = make_event(rnd, parent_sha, round_evidence, None, "Keep", reason)
             finalizing = True
             decision = RoundDecision(event, rnd.parent.artifact_id, parent_sha,
-                                     None, None, None, reason)
+                                     None, None, None, reason, plan_trace)
             settle_round(rnd, state, work_dir, decision, history)
             return
         if plan["action"] == "NoTrain":
@@ -78,7 +93,7 @@ def run_round(rnd) -> None:
             event = make_event(rnd, parent_sha, round_evidence, plan, "Keep", reason)
             finalizing = True
             decision = RoundDecision(event, rnd.parent.artifact_id, parent_sha,
-                                     None, None, plan, reason)
+                                     None, None, plan, reason, plan_trace)
             settle_round(rnd, state, work_dir, decision, history)
             return
 
@@ -86,27 +101,31 @@ def run_round(rnd) -> None:
         candidate = prepare_candidate(rnd, round_data, state, plan,
                                       parent_checkpoint, work_dir, parent_sha)
         gate_result = verify_candidate(rnd, candidate, round_data,
-                                       parent_checkpoint, task_config, plan, parent_sha)
+                                       parent_checkpoint, task_config, plan, parent_sha,
+                                       public_data.validation_rows, feature_cache)
         selected_artifact_id = (gate_result.submitted_candidate["artifact_id"]
                                 if gate_result.accepted else rnd.parent.artifact_id)
         selected_checkpoint_sha = (candidate.training_report["checkpoint_sha256"]
                                    if gate_result.accepted else parent_sha)
         reason = (("采纳候选：" if gate_result.accepted else "保留父模型：") +
-                  gate_result.local_result["reason"] + "；" + gate_result.platform_result["reason"])
+                  gate_result.local_result["reason"] + "；" + gate_result.platform_result["reason"] +
+                  "；" + gate_result.group_result["reason"])
+        # 下一轮经验只描述训练与 selection；门控结果留在 gate_record 和平台完成理由。
         event = make_event(rnd, parent_sha, round_evidence, plan,
-                           "Promote" if gate_result.accepted else "Keep", reason,
+                           "TrialCompleted", "候选完成续训与 selection 评估",
                            selection_gain(rnd.dataset_key, candidate.training_report))
         gate_record = {"round": rnd.round_index,
                        "candidate_artifact_id": gate_result.submitted_candidate["artifact_id"],
                        "selected_artifact_id": selected_artifact_id,
                        "local_gate": gate_result.local_result,
                        "platform_gate": gate_result.platform_result,
+                       "group_gate": gate_result.group_result,
                        "pool": {key: value for key, value in candidate.pool_summary.items()
                                 if key != "training_ids"},
                        "training_report_sha256": digest(candidate.training_report)}
         decision = RoundDecision(event, selected_artifact_id, selected_checkpoint_sha,
                                  candidate.pool_summary["training_ids"] if gate_result.accepted else None,
-                                 gate_record, plan, reason)
+                                 gate_record, plan, reason, plan_trace)
         finalizing = True
         settle_round(rnd, state, work_dir, decision, history)
     except Exception as error:
@@ -117,7 +136,7 @@ def run_round(rnd) -> None:
         if state is not None:
             event = make_event(rnd, parent_sha, round_evidence, plan, "FallbackKeep", reason)
             decision = RoundDecision(event, rnd.parent.artifact_id, parent_sha,
-                                     None, None, plan, reason)
+                                     None, None, plan, reason, plan_trace)
             settle_round(rnd, state, work_dir, decision, history)
         else:
             finish_round(rnd, rnd.parent.artifact_id, plan, reason, history)

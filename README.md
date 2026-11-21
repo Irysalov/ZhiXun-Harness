@@ -1,7 +1,7 @@
 # ZhiXun-Harness
 智训引擎Harness框架
 
-**当前 SDK 适配版**位于 [`SDK/submission/`](SDK/submission/)，默认将新到达样本稳定三分为训练、selection 和 gate。单轮入口 `runner.py` 依次调用 System state、Experience、Strategy、Improver、Target、Verifier 和 Successor 模块；各模块输入、输出与运行方式见[SDK 版本说明](SDK/版本说明.md)，数据划分依据见[关键实验说明](SDK/关键实验说明.md)。以下保留 2026-11-17 以前的本地规则版说明，供旧实验复现。
+**当前 SDK 适配版**位于 [`SDK/submission/`](SDK/submission/)，默认只使用平台累计下发的新数据，将新到达样本稳定三分为训练、selection 和 gate；基线旧 train/validation 均不参与默认决策。单轮入口 `runner.py` 依次调用 System state、Experience、Strategy、Improver、Target、Verifier 和 Successor 模块；各模块输入、输出与运行方式见[SDK 版本说明](SDK/版本说明.md)，当前实验见[关键实验说明](SDK/关键实验说明.md)第 11 节。以下保留 2026-11-17 以前的本地规则版说明，供旧实验复现。
 
 ## SDK 接入前的本地规则版
 

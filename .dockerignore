@@ -12,9 +12,5 @@ __pycache__
 .pytest_cache
 build
 dist
-SDK/industrial_baselines/**/public/
-SDK/industrial_baselines/**/checkpoint.npz
-SDK/industrial_baselines/**/history.jsonl
-SDK/industrial_baselines/**/training.json
-SDK/industrial_baselines/**/runs/
+SDK/industrial_baselines/
 SDK/simulator/

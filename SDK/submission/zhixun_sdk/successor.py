@@ -19,6 +19,7 @@ class RoundDecision:
     gate_record: dict | None  # 完整门控审计记录，不进入下轮模型提示。
     plan: dict | None  # 本轮合法方案，供 SDK 完成帧记录。
     reason: str  # 采纳、拒绝或回退的最终原因。
+    plan_trace: dict | None = None  # 完整方案尝试只留在审计状态，不送给下轮模型。
 
 
 def settle_round(rnd, state: dict, work_dir: Path, decision: RoundDecision,
@@ -32,9 +33,13 @@ def settle_round(rnd, state: dict, work_dir: Path, decision: RoundDecision,
     state["expected_parent_sha256"] = decision.selected_checkpoint_sha
     state["events"].append(decision.event)
     state["events"] = state["events"][-10:]
+    if decision.plan_trace is not None:
+        state.setdefault("plan_traces", []).append({"round": rnd.round_index, **decision.plan_trace})
+        state["plan_traces"] = state["plan_traces"][-10:]
     if decision.training_sample_ids is not None:
         state["historical_ids"] = sorted(set(state["historical_ids"]) | set(decision.training_sample_ids))
         state["trained_ids"] = decision.training_sample_ids
+        state["parent_start_round"] = rnd.round_index
     if decision.gate_record is not None:
         state.setdefault("gate_ledger", []).append(decision.gate_record)
     save_state(rnd, state, work_dir)

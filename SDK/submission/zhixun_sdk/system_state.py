@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 
@@ -27,7 +28,8 @@ def read_state(rnd) -> dict:
                 "expected_parent_sha256": rnd.parent.checkpoint_sha256,
                 "seen": {}, "historical_ids": [], "trained_ids": [], "first_seen": {},
                 "validation_sha256": None, "events": [], "heldout_roles": {},
-                "split_mode": None, "group_roles": {}}
+                "split_mode": None, "group_roles": {}, "plan_traces": [],
+                "parent_start_round": 0}
     state = json.loads(state_path.read_text(encoding="utf-8"))
     if (state.get("version") != 1 or state.get("dataset_key") != rnd.dataset_key or
             state.get("last_round") != rnd.round_index - 1 or
@@ -37,6 +39,8 @@ def read_state(rnd) -> dict:
             not isinstance(state.get("trained_ids"), list) or
             not isinstance(state.get("first_seen"), dict) or
             not isinstance(state.get("events"), list) or
+            not isinstance(state.get("plan_traces", []), list) or
+            type(state.get("parent_start_round", 0)) is not int or
             not isinstance(state.get("heldout_roles", {}), dict) or
             not isinstance(state.get("group_roles", {}), dict)):
         raise ValueError("状态轮次、任务或父检查点与 SDK 本轮不一致")
@@ -46,7 +50,11 @@ def read_state(rnd) -> dict:
 def save_state(rnd, state: dict, work_dir: Path) -> None:
     """在可写工作区生成状态副本，再通过 SDK 交给平台持久化。"""
     state_dir = rnd.state_workspace(work_dir / "state")
-    (state_dir / STATE_FILE).write_text(
-        json.dumps(state, ensure_ascii=False, sort_keys=True,
-                   separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
+    serialized_state = json.dumps(state, ensure_ascii=False, sort_keys=True,
+                                  separators=(",", ":"), allow_nan=False)
+    api_key = os.environ.get("PYTRIO_API_KEY")  # 本地真实调用时存在的密钥，不属于可继承状态。
+    if api_key:
+        encoded_key = json.dumps(api_key, ensure_ascii=False)[1:-1]
+        serialized_state = serialized_state.replace(encoded_key, "[已隐藏密钥]")
+    (state_dir / STATE_FILE).write_text(serialized_state + "\n", encoding="utf-8")
     rnd.save_state(state_dir)

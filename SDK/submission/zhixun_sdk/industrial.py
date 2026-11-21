@@ -1,4 +1,4 @@
-"""定位原工业模型包、核对 SDK 父检查点并提供批量或单样本预测。"""
+"""定位镜像内的工业模型脚本，核对 SDK 父检查点并提供预测。"""
 
 from __future__ import annotations
 
@@ -17,14 +17,14 @@ PACKAGE_NAMES = {
     "B": "cpu-b-rul-20261110-v1",
     "C": "cpu-c-guide-20261110-v1",
 }
-DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "industrial_baselines"
+MODEL_ROOT = Path(__file__).resolve().parents[1] / "industrial_models"
 
 
 def package_root(task_id: str) -> Path:
-    """按 A/B/C 定位原包副本；镜像中可用环境变量指定只读安装位置。"""
+    """按 A/B/C 定位 /app 内的训练脚本副本，不寻找模型权重或数据。"""
     if task_id not in PACKAGE_NAMES:
         raise ValueError("未知工业任务")
-    root = Path(os.environ.get("ZHIXUN_BASELINES_ROOT", DEFAULT_ROOT)) / PACKAGE_NAMES[task_id]
+    root = MODEL_ROOT / PACKAGE_NAMES[task_id]
     if not (root / "baselines" / "configs" / f"{task_id}.json").is_file():
         raise FileNotFoundError(f"工业模型配置不存在：{root}")
     return root
@@ -88,16 +88,43 @@ def load_model(task_id: str, checkpoint: str):
     return model
 
 
-def predict_rows(task_id: str, checkpoint: Path, rows: list[dict]) -> list[dict]:
-    """批量预测当前已可见行；只把 inputs 送入原模型，不传标签。"""
-    model = load_model(task_id, str(checkpoint))
-    _, data = original_modules(task_id)
-    features = []
-    for row in rows:
-        paths, values = data.flatten(row["inputs"])
-        if paths != model.meta["paths"]:
+class FeatureCache:
+    """本轮临时特征缓存；每行仍由原工业包的 flatten() 首次校验和展开。
+
+    仅在同一轮已审核的样本中按 ID 复用数值，绝不写进跨轮状态或候选产物。
+    未命中时重新调用原包，检查特征路径与父检查点一致。
+    """
+
+    def __init__(self, expected_paths: list[str]):
+        """绑定父检查点的特征路径，建立空的样本 ID 到数值向量映射。"""
+        self.expected_paths = expected_paths
+        self._values_by_id: dict[str, list[float]] = {}
+
+    def values(self, task_id: str, row: dict) -> list[float]:
+        """返回原包展开的数值；相同 ID 在本轮再次使用时直接取缓存。"""
+        sample_id = row.get("id")
+        if sample_id is not None and sample_id in self._values_by_id:
+            return self._values_by_id[sample_id]
+        _, data_module = original_modules(task_id)
+        paths, values = data_module.flatten(row["inputs"])
+        if paths != self.expected_paths:
             raise ValueError("样本特征与父检查点 schema 不一致")
-        features.append(values)
+        if sample_id is not None:
+            self._values_by_id[sample_id] = values
+        return values
+
+    def retain(self, sample_ids: set[str]) -> None:
+        """角色分配后只保留监测、selection 和 gate 将使用的特征。"""
+        self._values_by_id = {sample_id: values for sample_id, values in self._values_by_id.items()
+                              if sample_id in sample_ids}
+
+
+def predict_rows(task_id: str, checkpoint: Path, rows: list[dict],
+                 feature_cache: FeatureCache | None = None) -> list[dict]:
+    """批量预测可见行；复用本轮特征，只把 inputs 送入原模型。"""
+    model = load_model(task_id, str(checkpoint))
+    cache = feature_cache if feature_cache is not None else FeatureCache(model.meta["paths"])
+    features = [cache.values(task_id, row) for row in rows]
     if not features:
         return []
     raw = model.predict(np.asarray(features, dtype=np.float64))

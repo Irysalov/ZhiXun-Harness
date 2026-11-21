@@ -9,7 +9,7 @@ import json
 import math
 from pathlib import Path
 
-from .industrial import original_modules
+from .industrial import FeatureCache
 from .system_state import digest
 
 
@@ -21,14 +21,24 @@ class PublicData:
     validation_rows: list[dict]  # 平台本轮公开的验证投影，可能逐轮变化。
     newly_arrived_rows: list[dict]  # 相对上轮首次出现的行，用于更新前监测。
     pending_training_rows: list[dict]  # 未进入已采纳训练历史的行，供后续训练池选取。
+    feature_cache: FeatureCache | None = None  # 仅本轮复用的原包特征展开结果，不持久化。
 
 
-def audit_rows(rows, task_id: str, task_config: dict,
-               expected_paths: list[str], role: str) -> list[dict]:
-    """只保留 SDK 授权字段，并拒绝重复 ID、坏标签或特征变形。"""
-    _, data_module = original_modules(task_id)
+@dataclass(frozen=True)
+class AuditedRows:
+    """单份公开投影的审核结果；行和摘要在同一次遍历中生成。"""
+
+    rows: list[dict]  # 仅保留 SDK 允许字段的样本行。
+    hashes: dict[str, str]  # 样本 ID 到规范化行 SHA 的映射。
+
+
+def audit_rows(rows, task_id: str, task_config: dict, role: str,
+               feature_cache: FeatureCache,
+               known_hashes: dict[str, str] | None = None) -> AuditedRows:
+    """逐行核对身份与标签；仅对首次出现或内容变化的行展开特征。"""
     seen_ids = set()
     audited_rows = []
+    row_hashes = {}
     for row in rows:
         if not isinstance(row, dict) or not {"id", "inputs", "answer"} <= row.keys():
             raise ValueError(f"{role} 样本缺少固定字段")
@@ -37,9 +47,6 @@ def audit_rows(rows, task_id: str, task_config: dict,
             raise ValueError(f"{role} 样本 ID 重复或为空")
         if not isinstance(row["inputs"], dict):
             raise ValueError(f"{role} 输入不是对象")
-        feature_paths, _ = data_module.flatten(row["inputs"])
-        if feature_paths != expected_paths:
-            raise ValueError(f"{role} 特征与父模型不匹配")
         answer = row["answer"]
         if task_id == "A":
             if answer not in task_config["classes"]:
@@ -47,33 +54,45 @@ def audit_rows(rows, task_id: str, task_config: dict,
         elif (isinstance(answer, bool) or not isinstance(answer, (int, float)) or
               not math.isfinite(answer) or answer < 0):
             raise ValueError(f"{role} RUL 标签非法")
+        audited_row = {"id": sample_id, "inputs": row["inputs"], "answer": answer}
+        row_hash = digest(audited_row)
+        # 摘要相同意味着此行已在上轮通过完整特征校验；修改过的旧行仍须重新检查。
+        if known_hashes is None or known_hashes.get(sample_id) != row_hash:
+            feature_cache.values(task_id, audited_row)
         seen_ids.add(sample_id)
-        audited_rows.append({"id": sample_id, "inputs": row["inputs"], "answer": answer})
+        audited_rows.append(audited_row)
+        row_hashes[sample_id] = row_hash
     if not audited_rows:
         raise ValueError(f"{role} 数据为空")
-    return audited_rows
+    return AuditedRows(audited_rows, row_hashes)
 
 
-def receive_public(rnd, state: dict, task_config: dict, parent_model) -> PublicData:
+def receive_public(rnd, state: dict, task_config: dict, parent_model,
+                   include_validation: bool = False) -> PublicData:
     """审核 SDK 当前累计投影并计算新增与待训样本。
 
     ``state`` 保存上轮样本摘要；``task_config`` 和 ``parent_model`` 限定合法标签与特征。
+    默认只读取平台累计 train；仅显式使用 fixed-validation 时读取验证投影。
     返回 ``PublicData``，并在状态中更新首次出现轮次和已见样本摘要。
     """
-    expected_paths = parent_model.meta["paths"]
-    training_rows = audit_rows(rnd.data.training_rows(), rnd.dataset_key,
-                               task_config, expected_paths, "train")
-    validation_rows = audit_rows(rnd.data.validation_rows(), rnd.dataset_key,
-                                 task_config, expected_paths, "validation")
+    feature_cache = FeatureCache(parent_model.meta["paths"])
+    previous_hashes = state["seen"]
+    audited_train = audit_rows(rnd.data.training_rows(), rnd.dataset_key, task_config,
+                               "train", feature_cache, previous_hashes)
+    training_rows = audited_train.rows
+    validation_rows = []  # 默认流程不读取来源未确认的公开 validation。
+    if include_validation:
+        audited_validation = audit_rows(rnd.data.validation_rows(), rnd.dataset_key,
+                                        task_config, "validation", feature_cache)
+        validation_rows = audited_validation.rows
     training_ids = {row["id"] for row in training_rows}
     if training_ids & {row["id"] for row in validation_rows}:
         raise ValueError("公开训练与验证 ID 重叠")
-    current_hashes = {row["id"]: digest(row) for row in training_rows}
-    previous_hashes = state["seen"]
+    current_hashes = audited_train.hashes
     if any(sample_id not in current_hashes or current_hashes[sample_id] != row_hash
            for sample_id, row_hash in previous_hashes.items()):
         raise ValueError("累计训练投影删除或修改了已下发样本")
-    state["validation_sha256"] = digest(validation_rows)
+    state["validation_sha256"] = digest(validation_rows) if include_validation else None
     newly_arrived_rows = [row for row in training_rows if row["id"] not in previous_hashes]
     historical_ids = set(state["historical_ids"])
     parent_trained_ids = set(state["trained_ids"])
@@ -83,7 +102,8 @@ def receive_public(rnd, state: dict, task_config: dict, parent_model) -> PublicD
     for row in newly_arrived_rows:
         state["first_seen"][row["id"]] = rnd.round_index
     state["seen"] = current_hashes
-    return PublicData(training_rows, validation_rows, newly_arrived_rows, pending_training_rows)
+    return PublicData(training_rows, validation_rows, newly_arrived_rows,
+                      pending_training_rows, feature_cache)
 
 
 def split_validation(validation_rows: list[dict], task_id: str,

@@ -9,7 +9,6 @@ import json
 import os
 import re
 
-from .industrial import package_root
 from .platform_data import PublicData, split_validation
 
 
@@ -108,20 +107,7 @@ def assign_structured_roles(task_id: str, rows: list[dict]) -> dict[str, str] | 
     return role_by_id
 
 
-def _baseline_trained_ids(task_id: str, parent_sha: str) -> set[str]:
-    """仅当父检查点就是本地官方基线时，识别基线已用过的原始行。"""
-    root = package_root(task_id)
-    checkpoint = root / "checkpoint.npz"
-    if not checkpoint.is_file() or "sha256:" + hashlib.sha256(checkpoint.read_bytes()).hexdigest() != parent_sha:
-        return set()
-    path = root / "public" / "train.jsonl"
-    if not path.is_file():
-        return set()
-    with path.open(encoding="utf-8") as stream:
-        return {json.loads(line)["id"] for line in stream if line.strip()}
-
-
-def split_round(task_id: str, round_index: int, parent_sha: str, state: dict,
+def split_round(task_id: str, round_index: int, state: dict,
                 public_data: PublicData, classes: list[str]) -> RoundData:
     """给首次出现的样本分配固定用途，再从累计数据恢复本轮各集合。
 
@@ -147,11 +133,8 @@ def split_round(task_id: str, round_index: int, parent_sha: str, state: dict,
                          {"mode": mode, "train": len(training_rows),
                           "selection": len(selection_rows), "gate": len(gate_rows)})
     heldout_roles = state.setdefault("heldout_roles", {})  # 首次分配后跨轮沿用的留出角色。
-    baseline_trained_ids = _baseline_trained_ids(task_id, parent_sha) if round_index == 1 else set()
-    eligible_arrivals = [row for row in newly_arrived_rows if row["id"] not in baseline_trained_ids]
-    if round_index == 1 and not baseline_trained_ids:
-        # 不知道父模型原始训练行身份时，首轮全部保留给训练；后续新增行才作留出。
-        eligible_arrivals = []
+    # 平台公开 train 只含逐轮下发的新数据；首轮全部样本也要固定用途并监测。
+    eligible_arrivals = newly_arrived_rows
     if mode == MODES[1]:
         assigned_roles = assign_stable_roles(eligible_arrivals)
     else:
@@ -185,13 +168,10 @@ def split_round(task_id: str, round_index: int, parent_sha: str, state: dict,
         if role != "train":
             heldout_roles[identity] = role
     allowed_training_rows = [row for row in training_rows if row["id"] not in heldout_roles]
-    monitor_rows = [row for row in newly_arrived_rows
-                    if row["id"] not in heldout_roles and row["id"] not in baseline_trained_ids]
+    monitor_rows = [row for row in eligible_arrivals if row["id"] not in heldout_roles]
     allowed_pending_rows = [row for row in pending_training_rows if row["id"] not in heldout_roles]
     selection_rows = [row for row in training_rows if heldout_roles.get(row["id"]) == "selection"]
     gate_rows = [row for row in training_rows if heldout_roles.get(row["id"]) == "gate"]
-    if not selection_rows or not gate_rows:
-        selection_rows, gate_rows = split_validation(validation_rows, task_id, classes)
     role_summary = {
         "mode": mode, "train": len(allowed_training_rows), "selection": len(selection_rows), "gate": len(gate_rows),
         "heldout": len(heldout_roles), "unused": sum(role == "unused" for role in heldout_roles.values())}

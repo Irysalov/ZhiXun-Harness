@@ -10,13 +10,84 @@ import os
 from pathlib import Path
 from queue import Queue
 import shutil
+import subprocess
+import sys
 from threading import Thread
+import urllib.error
+import urllib.request
 
 from contest_harness.predict import Sample, normalize_output
 from contest_harness.round import Round
 
 import contest_submission
-from zhixun_sdk.industrial import package_root, predict_rows
+from simulator.audit import RoundAudit, save_run_review
+from zhixun_sdk.industrial import PACKAGE_NAMES, package_root, predict_rows
+
+
+SDK_ROOT = Path(__file__).resolve().parents[1]
+PYTRIO_MODEL_ID = "Qwen/Qwen3.8-27B"
+PYTRIO_MODEL_IDS = ("Qwen/Qwen3.5-4B", PYTRIO_MODEL_ID)
+
+
+def verify_local_sources(expected_sdk_root: Path | None = None) -> dict[str, str]:
+    """核对当前运行的模拟器、选手代码和官方 SDK 均来自同一份 SDK 目录。
+
+    ``expected_sdk_root`` 由编辑器或命令行明确指定；若启动了另一份项目，
+    在读取数据和调用模型前报错。返回实际模块路径，供运行记录使用。
+    """
+    actual_root = SDK_ROOT.resolve()
+    if expected_sdk_root is not None and Path(expected_sdk_root).resolve() != actual_root:
+        raise RuntimeError(f"启动了错误的 SDK 副本：期望 {Path(expected_sdk_root).resolve()}，"
+                           f"实际 {actual_root}")
+    module_paths = {
+        "simulator.host": Path(__file__).resolve(),
+        "contest_submission": Path(contest_submission.__file__).resolve(),
+        "zhixun_sdk.industrial": Path(sys.modules[predict_rows.__module__].__file__).resolve(),
+        "contest_harness.round": Path(sys.modules[Round.__module__].__file__).resolve(),
+    }
+    expected_paths = {
+        "simulator.host": actual_root / "simulator" / "host.py",
+        "contest_submission": actual_root / "submission" / "contest_submission.py",
+        "zhixun_sdk.industrial": actual_root / "submission" / "zhixun_sdk" / "industrial.py",
+        "contest_harness.round": actual_root / "contest-harness-sdk-1.0.2" / "contest_harness" / "round.py",
+    }
+    for name, actual_path in module_paths.items():
+        if actual_path != expected_paths[name]:
+            raise RuntimeError(f"{name} 从另一份项目加载：{actual_path}；期望 {expected_paths[name]}")
+    return {name: str(path) for name, path in module_paths.items()}
+
+
+def source_manifest() -> dict:
+    """记录本次运行使用的源码身份；只保存路径和哈希，不保存密钥或源码内容。"""
+    module_paths = verify_local_sources()
+    source_files = sorted((SDK_ROOT / "simulator").glob("*.py"))
+    source_files += sorted((SDK_ROOT / "submission").glob("*.py"))
+    source_files += sorted((SDK_ROOT / "submission" / "zhixun_sdk").rglob("*.py"))
+    source_files += sorted((SDK_ROOT / "submission" / "industrial_models").rglob("*.py"))
+    source_files += sorted((SDK_ROOT / "submission" / "industrial_models").rglob("*.json"))
+    source_files += sorted((SDK_ROOT / "contest-harness-sdk-1.0.2" / "contest_harness").rglob("*.py"))
+    hashes = {str(path.relative_to(SDK_ROOT)).replace("\\", "/"):
+              hashlib.sha256(path.read_bytes()).hexdigest() for path in source_files}
+    fingerprint = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode("utf-8")).hexdigest()
+    git_commit = None
+    try:
+        result = subprocess.run(["git", "rev-parse", "--show-toplevel", "HEAD"],
+                                cwd=SDK_ROOT.parent, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace",
+                                timeout=5, check=False)
+        lines = result.stdout.splitlines()
+        if result.returncode == 0 and len(lines) == 2 and Path(lines[0]).resolve() == SDK_ROOT.parent.resolve():
+            git_commit = lines[1]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return {"sdk_root": str(SDK_ROOT.resolve()), "entry_script": str(Path(sys.argv[0]).resolve()),
+            "python_executable": str(Path(sys.executable).resolve()), "git_commit": git_commit,
+            "loaded_modules": module_paths, "source_sha256": hashes, "source_fingerprint": fingerprint}
+
+
+def baseline_fixture_root(task_id: str) -> Path:
+    """定位模拟平台持有的原始基线资料，选手镜像不读取这个目录。"""
+    return SDK_ROOT / "industrial_baselines" / PACKAGE_NAMES[task_id]
 
 
 def _sha(raw: bytes) -> str:
@@ -82,24 +153,35 @@ class SimulatedPlatform:
 
     def __init__(self, task_id: str, train_snapshots: list[list[dict]], validation: list[dict],
                  root: Path, *, model_action: str = "NoTrain", score_rows: list[dict] | None = None,
-                 train_rounds: tuple[int, ...] = ()):
-        if task_id not in ("A", "B", "C") or model_action not in ("Train", "NoTrain", "InvalidPlan", "Scheduled"):
+                 train_rounds: tuple[int, ...] = (), model_id: str | None = None):
+        if task_id not in ("A", "B", "C") or model_action not in ("Train", "NoTrain", "InvalidPlan", "Scheduled", "Rule", "PyTRiO"):
             raise ValueError("模拟任务或模型响应模式无效")
+        if model_id is not None and model_action != "PyTRiO":
+            raise ValueError("仅真实 PyTRiO 模式可指定模型 ID")
+        if model_action == "PyTRiO" and model_id is not None and model_id not in PYTRIO_MODEL_IDS:
+            raise ValueError("模型 ID 不在允许的 PyTRiO 列表中")
+        if model_action == "PyTRiO" and not os.environ.get("PYTRIO_API_KEY"):
+            raise ValueError("真实模型模式需要当前进程的 PYTRIO_API_KEY")
         self.task_id = task_id
         self.train_snapshots = train_snapshots
         self.validation = validation
         self.root = Path(root)
         self.model_action = model_action
+        self.model_name = (model_id or PYTRIO_MODEL_ID) if model_action == "PyTRiO" else "base:Qwen3.8-27B"
         self.train_rounds = train_rounds
         self.score_rows = score_rows or []
         self.score_history = []
+        self.audit_summaries = []
         self._score_cache = {}
+        manifest = source_manifest()
         self.root.mkdir(parents=True, exist_ok=False)
+        (self.root / "source_manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.artifacts = {}
         self.history = []
         self.saved_state = None
         self.parent_id = "baseline"
-        original = package_root(task_id) / "checkpoint.npz"
+        original = baseline_fixture_root(task_id) / "checkpoint.npz"
         first = self.root / "artifacts" / "baseline"
         first.mkdir(parents=True)
         shutil.copyfile(original, first / "checkpoint.npz")
@@ -110,6 +192,8 @@ class SimulatedPlatform:
     def _measure(self, artifact_id: str, directory: Path, rows: list[dict] | None = None) -> dict:
         """使用选手的工业模型预测代码与 SDK 输出形状检查来测量指定数据。"""
         rows = self.validation if rows is None else rows
+        if not rows:
+            return {}  # 默认没有公开 validation 时，模拟平台不制造测量分数。
         cache_key = (artifact_id, id(rows))
         if cache_key in self._score_cache:
             return self._score_cache[cache_key]
@@ -132,11 +216,46 @@ class SimulatedPlatform:
             else:
                 os.environ["CONTEST_ARTIFACT_PATH"] = prior
 
-    def _model(self, frame: dict) -> dict:
-        """以结构化假回复替代收费 Qwen，只测试调用帧和方案解析。"""
+    def _pytrio_response(self, frame: dict, start: dict) -> dict:
+        """模拟宿主绑定官方提示后请求选定模型，原样转交模型响应。"""
+        metadata = {key: start[key] for key in ("run_id", "dataset_key", "round_index", "stage_id",
+                                                "prompt_version", "task_contract") if key in start}
+        official_prompt = start["prompt"] + "\n" + json.dumps(
+            metadata, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        messages = [dict(item) for item in frame["messages"]]
+        if messages[0]["role"] == "system":
+            if not isinstance(messages[0].get("content"), str):
+                raise ValueError("system 提示必须是文本")
+            messages[0]["content"] = official_prompt + "\n\n" + messages[0]["content"]
+        else:
+            messages.insert(0, {"role": "system", "content": official_prompt})
+        request_body = {key: value for key, value in frame.items()
+                        if key not in ("type", "id", "messages")}
+        request_body.update(model=self.model_name, messages=messages, stream=False)
+        api_key = os.environ["PYTRIO_API_KEY"]
+        base_url = os.environ.get("PYTRIO_BASE_URL", "https://pytrio.com").rstrip("/")
+        request = urllib.request.Request(
+            base_url + "/api/openai/v1/chat/completions",
+            data=json.dumps(request_body, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+            headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                payload = json.load(response)
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(f"PyTRiO 请求失败：HTTP {error.code}") from None
+        provider_call_id = payload.get("id") if isinstance(payload, dict) else None
+        if not isinstance(provider_call_id, str) or not provider_call_id or not payload.get("choices"):
+            raise ValueError("PyTRiO 未返回可核对的调用 ID 或回复")
+        return {"type": "model_response", "id": frame["id"],
+                "call_id": "pytrio-" + provider_call_id, "response": payload}
+
+    def _model(self, frame: dict, start: dict) -> dict:
+        """按显式模式返回模拟方案，或通过 PyTRiO 请求真实 Qwen 方案。"""
         messages = frame["messages"]
-        if not messages or messages[0]["role"] != "system" or not any(item["role"] == "user" for item in messages):
+        if not messages or not any(item["role"] == "user" for item in messages):
             raise ValueError("模型请求没有选手提示或证据")
+        if self.model_action == "PyTRiO":
+            return self._pytrio_response(frame, start)
         user = next(item["content"] for item in reversed(messages) if item["role"] == "user")
         if "本轮工业数据处理失败" in user:
             content = "已收到"
@@ -149,8 +268,12 @@ class SimulatedPlatform:
                                      ensure_ascii=False)
             else:
                 config = context["base_training"]
-                action = ("Train" if context["round"] in self.train_rounds else "NoTrain"
-                          if self.model_action == "Scheduled" else self.model_action)
+                if self.model_action == "Scheduled":
+                    action = "Train" if context["round"] in self.train_rounds else "NoTrain"
+                elif self.model_action == "Rule":
+                    action = "Train" if context["rule_hint"].startswith("Train：") else "NoTrain"
+                else:
+                    action = self.model_action
                 if context["evidence"]["supervised"]["level"] == "insufficient":
                     action = "NoTrain"
                 content = json.dumps({"action": action,
@@ -210,7 +333,18 @@ class SimulatedPlatform:
         score_before = self._measure(self.parent_id, self.artifacts[self.parent_id][1], self.score_rows) if self.score_rows else None
         round_dir = self.root / f"round-{index:02d}"
         round_dir.mkdir()
-        train_path, validation_path = round_dir / "train.jsonl", round_dir / "validation.jsonl"
+        previous_ids = ({row["id"] for row in self.train_snapshots[index - 2]}
+                        if index > 1 else set())
+        audit = RoundAudit(round_dir / "logs", task=self.task_id, round_index=index,
+                           model_name=self.model_name, model_action=self.model_action,
+                           parent_artifact_id=self.parent_id,
+                           cumulative_rows=len(self.train_snapshots[index - 1]),
+                           newly_visible_rows=sum(row["id"] not in previous_ids
+                                                  for row in self.train_snapshots[index - 1]),
+                           validation_rows=len(self.validation))
+        data_dir = round_dir / "data"
+        data_dir.mkdir()
+        train_path, validation_path = data_dir / "train.jsonl", data_dir / "validation.jsonl"
         for path, rows in ((train_path, self.train_snapshots[index - 1]),
                            (validation_path, self.validation)):
             with path.open("x", encoding="utf-8") as stream:
@@ -219,6 +353,9 @@ class SimulatedPlatform:
                     stream.write(_frame(clean))
         previous = round_dir / "previous"
         shutil.copytree(self.artifacts[self.parent_id][1], previous)
+        state_mount = round_dir / "state" if self.saved_state else None
+        if state_mount is not None:
+            shutil.copytree(self.saved_state, state_mount)
         parent_receipt = self.artifacts[self.parent_id][0]
         parent_sha = next(item["sha256"] for item in parent_receipt["files"]
                           if item["path"] == "checkpoint.npz")
@@ -232,12 +369,13 @@ class SimulatedPlatform:
                                           "source_metadata": False}}
         start = {"type": "start", "protocol": "contest.harness.workspace.v2",
                  "run_id": "local-simulation", "dataset_key": self.task_id, "round_index": index,
-                 "stage_id": "offline-simulation", "prompt": "只使用当前公开数据与父模型改进工业模型。",
+                 "stage_id": "local-pytrio" if self.model_action == "PyTRiO" else "offline-simulation",
+                 "prompt": "只使用当前公开数据与父模型改进工业模型。",
                  "prompt_version": "industrial-workspace-flexible-v3", "task_contract": contract,
-                 "model_name": "base:Qwen3.8-27B", "max_output_tokens": 1024,
+                 "model_name": self.model_name, "max_output_tokens": 1024,
                  "parent_checkpoint_sha256": parent_sha, "parent_artifact": parent_receipt,
                  "artifacts": [item[0] for item in self.artifacts.values()],
-                 "state_path": str(self.saved_state) if self.saved_state else None,
+                 "state_path": str(state_mount) if state_mount else None,
                  "state_sha256": self._state_sha(), "current_validation": {"metrics": self._measure(self.parent_id, previous)},
                  "resource_limits": {"candidate_upload_bytes_per_round": 64 * 1024 * 1024},
                  "wall_seconds": 600}
@@ -280,12 +418,11 @@ class SimulatedPlatform:
                     if saved is not None:
                         self.saved_state = saved
                     self.parent_id = record["selected_artifact_id"]
-                    if self.score_rows:
+                    score_after = (self._measure(self.parent_id, self.artifacts[self.parent_id][1],
+                                                 self.score_rows) if self.score_rows else None)
+                    if score_after is not None:
                         self.score_history.append({"round": index, "selected_artifact_id": self.parent_id,
-                                                   "before": score_before,
-                                                   "after": self._measure(self.parent_id,
-                                                                          self.artifacts[self.parent_id][1],
-                                                                          self.score_rows)})
+                                                   "before": score_before, "after": score_after})
                     self.history.append({"id": f"round-{index:02d}", "round_index": index,
                                          "selected_artifact_id": self.parent_id,
                                          "model_call_ids": record["model_call_ids"]})
@@ -293,6 +430,8 @@ class SimulatedPlatform:
                     worker.join(timeout=30)
                     if participant_error or worker.is_alive():
                         raise RuntimeError("选手未在平台确认后正常结束")
+                    self._save_audit(audit, lambda: audit.completed(record, saved, round_dir,
+                                                                    score_before, score_after))
                     return record
                 if frame.get("id") != sequence:
                     raise ValueError("RPC 序号错误")
@@ -301,10 +440,13 @@ class SimulatedPlatform:
                     response = {"type": "history_response", "id": frame["id"],
                                 "records": self.history}
                 elif kind == "model_request":
-                    response = self._model(frame)
+                    self._observe_audit(audit.model_request, frame)
+                    response = self._model(frame, start)
+                    self._observe_audit(audit.model_response, response)
                     call_ids.append(response["call_id"])
                 elif kind == "candidate_request":
                     response, _ = self._upload(frame, round_dir)
+                    self._observe_audit(audit.candidate_uploaded, response)
                 elif kind == "state_request":
                     if frame.get("parent_state_sha256") != self._state_sha():
                         raise ValueError("状态保存引用了错误的轮次初始状态")
@@ -319,14 +461,37 @@ class SimulatedPlatform:
                     saved = state_dir
                     response = {"type": "state_response", "id": frame["id"],
                                 "state_sha256": self._state_sha(state_dir)}
+                    self._observe_audit(audit.state_saved, response["state_sha256"])
                 else:
                     raise ValueError(f"未知协议帧：{kind}")
                 inbox.put(_frame(response))
+        except Exception as error:
+            self._save_audit(audit, lambda: audit.failed(error))
+            raise
         finally:
+            inbox.put("")  # 宿主调用出错时关闭 SDK 输入，避免选手线程长期等待回执。
             if prior_work is None:
                 os.environ.pop("CONTEST_WORK", None)
             else:
                 os.environ["CONTEST_WORK"] = prior_work
+
+    @staticmethod
+    def _observe_audit(operation, value) -> None:
+        """本地观察失败时只报告，不影响 SDK 帧交互。"""
+        try:
+            operation(value)
+        except Exception as error:
+            print(f"本地审阅事件记录失败：{type(error).__name__}: {error}", file=sys.stderr)
+
+    def _save_audit(self, audit: RoundAudit, summary_builder) -> None:
+        """本地审阅文件写入失败时报告问题，但不改变已形成的模型决定。"""
+        try:
+            summary = summary_builder()
+            safe_summary = audit.save(summary)
+            self.audit_summaries.append(safe_summary)
+            save_run_review(self.root / "review.md", self.audit_summaries)
+        except Exception as error:
+            print(f"本地审阅记录写入失败：{type(error).__name__}: {error}", file=sys.stderr)
 
     def _state_sha(self, directory: Path | None = None) -> str:
         """计算模拟状态摘要；首轮用空摘要。"""
