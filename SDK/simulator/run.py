@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -50,6 +51,10 @@ def main() -> None:
                         default="NoTrain")
     parser.add_argument("--model-id", choices=PYTRIO_MODEL_IDS,
                         help="PyTRiO 模式使用的模型；默认 Qwen/Qwen3.8-27B")
+    parser.add_argument("--performance-history-mode", choices=("recent", "all"),
+                        help="监督性能的历史参照：最近批次或父模型上线后的全部历史")
+    parser.add_argument("--performance-history-max-batches", type=int,
+                        help="recent 模式最多回看几批；默认 3")
     parser.add_argument("--stream-dir", type=Path,
                         default=SDK_ROOT.parents[1] / "_datasets/processed/monitor-stream-v1")
     parser.add_argument("--output-root", type=Path, default=SDK_ROOT / "simulator/runs")
@@ -62,6 +67,12 @@ def main() -> None:
         parser.error("--rounds 必须在 1..10")
     if args.model_id and args.model_action != "PyTRiO":
         parser.error("--model-id 仅适用于 --model-action PyTRiO")
+    if args.performance_history_max_batches is not None and args.performance_history_max_batches < 1:
+        parser.error("--performance-history-max-batches 必须是正整数")
+    if args.performance_history_mode:
+        os.environ["ZHIXUN_PERFORMANCE_HISTORY_MODE"] = args.performance_history_mode
+    if args.performance_history_max_batches is not None:
+        os.environ["ZHIXUN_PERFORMANCE_HISTORY_MAX_BATCHES"] = str(args.performance_history_max_batches)
     snapshots, validation = prepare_snapshots(args.task, args.stream_dir, args.rounds)
     args.output_root.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix=f"{args.task}-{args.model_action.lower()}-", dir=args.output_root))

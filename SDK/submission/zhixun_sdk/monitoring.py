@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 import math
+import os
 
 import numpy as np
 from scipy.stats import ks_2samp
@@ -12,27 +13,67 @@ from scipy.stats import ks_2samp
 from .industrial import FeatureCache, original_modules
 
 
+PERFORMANCE_HISTORY_MODES = ("recent", "all")
+DEFAULT_PERFORMANCE_HISTORY_MAX_BATCHES = 3
+
+
+def performance_history_settings() -> tuple[str, int]:
+    """读取本轮历史性能池的选择方式；recent 的批次数上限默认是三批。"""
+    history_mode = os.environ.get("ZHIXUN_PERFORMANCE_HISTORY_MODE", "recent")  # 本轮选近期历史还是全部历史。
+    max_batches_text = os.environ.get("ZHIXUN_PERFORMANCE_HISTORY_MAX_BATCHES", "3")  # recent 可回看的批数上限。
+    if history_mode not in PERFORMANCE_HISTORY_MODES:
+        raise ValueError("历史性能池模式必须是 recent 或 all")
+    try:
+        max_batches = int(max_batches_text)
+    except ValueError as error:
+        raise ValueError("历史性能池最大批数必须是正整数") from error
+    if max_batches < 1:
+        raise ValueError("历史性能池最大批数必须是正整数")
+    return history_mode, max_batches
+
+
 def recent_reference_rows(training_rows: list[dict], first_seen: dict[str, int],
-                          round_index: int, fallback_rows: list[dict]) -> tuple[list[dict], str]:
-    """选最近两个已到达批次作 K-S 参考；尚无历史新批时使用 selection。"""
+                          round_index: int) -> tuple[list[dict], str]:
+    """选最近两个已到达的监测批次作 K-S 参考；首批没有历史参考。"""
     # 可比较的历史轮次只包含上一轮之前到达且获准监测的训练角色样本。
     available_rounds = sorted({first_seen.get(row["id"], 0) for row in training_rows
                                if 0 < first_seen.get(row["id"], 0) < round_index})
     if not available_rounds:
-        return fallback_rows, "selection"
+        return [], "no_history"
     reference_rounds = set(available_rounds[-2:])
     return ([row for row in training_rows if first_seen.get(row["id"]) in reference_rounds],
             "recent_arrivals")
 
 
-def supervised_window_rows(training_rows: list[dict], first_seen: dict[str, int],
-                           round_index: int, parent_start_round: int) -> list[dict]:
-    """合并当前父模型上线后最近三个已到达批次，供有标签的性能判断。"""
-    # 只取当前父模型上线后首次到达的训练角色行；首轮新批也在窗口内。
-    available_rounds = sorted({first_seen.get(row["id"], 0) for row in training_rows
-                               if parent_start_round < first_seen.get(row["id"], 0) <= round_index})
-    selected_rounds = set(available_rounds[-3:])
-    return [row for row in training_rows if first_seen.get(row["id"]) in selected_rounds]
+def _enough_labels(rows: list[dict], task_id: str) -> bool:
+    """检查一段监测行是否足以计算可比较的任务指标。"""
+    if task_id == "A":
+        class_counts = Counter(row["answer"] for row in rows)
+        return sum(count >= 10 for count in class_counts.values()) >= 2
+    return len(rows) >= 20
+
+
+def available_monitoring_history(training_rows: list[dict], first_seen: dict[str, int],
+                                 round_index: int, parent_start_round: int) -> list[dict]:
+    """返回父模型上线后、本轮新批到达前的全部监测行，不读取 selection/gate。"""
+    return [row for row in training_rows
+            if parent_start_round < first_seen.get(row["id"], 0) < round_index]
+
+
+def select_performance_history(available_rows: list[dict], first_seen: dict[str, int],
+                               mode: str, max_batches: int) -> tuple[list[dict], dict]:
+    """从全部可用历史中选本轮性能参照，并返回可审计的批次和行数。"""
+    if mode not in PERFORMANCE_HISTORY_MODES or type(max_batches) is not int or max_batches < 1:
+        raise ValueError("历史性能池选择参数非法")
+    available_rounds = sorted({first_seen[row["id"]] for row in available_rows})  # 当前父模型上线后的全部既往批次。
+    # n 是实际可用的既往批数；recent 只取其中最近的 min(n, max_batches) 批。
+    selected_rounds = available_rounds if mode == "all" else available_rounds[-max_batches:]
+    selected_round_set = set(selected_rounds)  # 用于从全部可用历史中快速定位本轮参照。
+    selected_rows = [row for row in available_rows if first_seen[row["id"]] in selected_round_set]
+    summary = {"mode": mode, "max_batches": max_batches,
+               "available_rounds": available_rounds, "available_rows": len(available_rows),
+               "selected_rounds": selected_rounds, "selected_rows": len(selected_rows)}
+    return selected_rows, summary
 
 
 def metrics(rows: list[dict], outputs: list[dict], task_id: str, classes: list[str]) -> dict:
@@ -101,56 +142,59 @@ def ks_drift(task_id: str, reference: list[dict], current: list[dict],
     return result
 
 
-def evidence(task_id: str, new_rows: list[dict], reference_rows: list[dict],
-             selection_rows: list[dict], parent_checkpoint, classes: list[str], predictor,
+def evidence(task_id: str, new_rows: list[dict], ks_reference_rows: list[dict],
+             performance_reference_rows: list[dict], parent_checkpoint,
+             classes: list[str], predictor,
              feature_cache: FeatureCache | None = None,
-             reference_source: str = "selection",
-             performance_rows: list[dict] | None = None) -> dict:
+             ks_reference_source: str = "no_history") -> dict:
     """用更新前父模型形成可交给 Strategy 的非 gate 证据。
 
-    ``new_rows`` 是本轮新到的监测行；``reference_rows`` 供 K-S 比较；
-    ``selection_rows`` 供监督性能参考；``performance_rows`` 合并同一父模型下的近期新行。
+    ``new_rows`` 是本轮新到的监测行；``ks_reference_rows`` 供 K-S 比较；
+    历史性能池仅含当前父模型上线后的既往监测行；当前性能只用本轮新行。
     ``predictor`` 只对输入特征预测。返回监督退化级别、K-S 报警和两侧指标，不读取 gate。
     """
-    performance_rows = new_rows if performance_rows is None else performance_rows
-    selection_metrics = (metrics(selection_rows,
-                                 predictor(task_id, parent_checkpoint, selection_rows, feature_cache), task_id, classes)
-                         if selection_rows else None)
-    # 同一次预测供本批指标和跨批监督判断复用，避免重复调用工业模型。
-    performance_outputs = (predictor(task_id, parent_checkpoint, performance_rows, feature_cache)
-                           if performance_rows else [])
-    output_by_id = {row["id"]: output for row, output in zip(performance_rows, performance_outputs)}
-    new_batch_metrics = (metrics(new_rows, [output_by_id[row["id"]] for row in new_rows], task_id, classes)
-                         if new_rows else None)
-    performance_metrics = (metrics(performance_rows, performance_outputs, task_id, classes)
-                           if performance_rows else None)
-    input_drift = ks_drift(task_id, reference_rows, new_rows, feature_cache)
-    input_drift["reference_source"] = reference_source
-    if not performance_rows or selection_metrics is None:
-        supervised_signal = {"level": "insufficient", "drop": None}
+    reference_outputs = (predictor(task_id, parent_checkpoint, performance_reference_rows, feature_cache)
+                         if performance_reference_rows else [])
+    reference_metrics = (metrics(performance_reference_rows, reference_outputs, task_id, classes)
+                         if performance_reference_rows else None)
+    new_outputs = (predictor(task_id, parent_checkpoint, new_rows, feature_cache) if new_rows else [])
+    new_batch_metrics = metrics(new_rows, new_outputs, task_id, classes) if new_rows else None
+    input_drift = ks_drift(task_id, ks_reference_rows, new_rows, feature_cache)
+    input_drift["reference_source"] = ks_reference_source
+    if not _enough_labels(new_rows, task_id):
+        supervised_signal = {"level": "insufficient", "drop": None, "reason": "current_labels"}
+    elif not performance_reference_rows:
+        supervised_signal = {"level": "no_reference", "drop": None, "reason": "no_history"}
+    elif not _enough_labels(performance_reference_rows, task_id):
+        supervised_signal = {"level": "no_reference", "drop": None, "reason": "history_labels"}
     elif task_id == "A":
-        class_support = performance_metrics["class_support"]
-        enough_labels = len(class_support) >= 2 and min(class_support.values()) >= 10
-        present_classes = list(class_support)
-        selection_f1 = sum(selection_metrics["class_f1"][label] for label in present_classes) / len(present_classes)
-        window_f1 = sum(performance_metrics["class_f1"][label] for label in present_classes) / len(present_classes)
-        performance_drop = selection_f1 - window_f1
-        supervised_signal = {"level": ("insufficient" if not enough_labels else "drift" if performance_drop >= .03
-                                       else "warning" if performance_drop >= .02 else "safe"),
-                             "drop": performance_drop, "severe": performance_drop >= .10}
+        # 只比较两侧都有至少十条真实标签的类别，避免批次类别构成改变制造虚假退化。
+        comparable_classes = [label for label in classes
+                              if min(reference_metrics["class_support"].get(label, 0),
+                                     new_batch_metrics["class_support"].get(label, 0)) >= 10]
+        if len(comparable_classes) < 2:
+            supervised_signal = {"level": "no_reference", "drop": None, "reason": "class_overlap"}
+        else:
+            reference_f1 = sum(reference_metrics["class_f1"][label] for label in comparable_classes) / len(comparable_classes)
+            current_f1 = sum(new_batch_metrics["class_f1"][label] for label in comparable_classes) / len(comparable_classes)
+            performance_drop = reference_f1 - current_f1
+            supervised_signal = {"level": ("drift" if performance_drop >= .03
+                                           else "warning" if performance_drop >= .02 else "safe"),
+                                 "drop": performance_drop, "severe": performance_drop >= .10,
+                                 "compared_classes": comparable_classes,
+                                 "reference_f1": reference_f1, "current_f1": current_f1}
     else:
-        enough_labels = len(performance_rows) >= 20
-        selection_rmse = selection_metrics["rmse"]
-        window_rmse = performance_metrics["rmse"]
-        performance_drop = window_rmse - selection_rmse
-        supervised_signal = {"level": ("insufficient" if not enough_labels else "drift"
-                                       if window_rmse >= max(selection_rmse * 1.10, selection_rmse + 1)
-                                       else "warning" if window_rmse >= max(selection_rmse * 1.05, selection_rmse + .5)
+        reference_rmse = reference_metrics["rmse"]
+        window_rmse = new_batch_metrics["rmse"]
+        performance_drop = window_rmse - reference_rmse
+        supervised_signal = {"level": ("drift" if window_rmse >= max(reference_rmse * 1.10, reference_rmse + 1)
+                                       else "warning" if window_rmse >= max(reference_rmse * 1.05, reference_rmse + .5)
                                        else "safe"),
                              "drop": performance_drop,
-                             "severe": window_rmse >= max(selection_rmse * 1.30, selection_rmse + 2)}
-    return {"new_rows": len(new_rows), "reference_metric": selection_metrics,
-            "current_metric": new_batch_metrics, "supervised_rows": len(performance_rows),
-            "supervised_metric": performance_metrics, "supervised": supervised_signal,
+                             "severe": window_rmse >= max(reference_rmse * 1.30, reference_rmse + 2)}
+    return {"new_rows": len(new_rows), "reference_rows": len(performance_reference_rows),
+            "reference_metric": reference_metrics, "current_metric": new_batch_metrics,
+            "supervised_rows": len(new_rows),
+            "supervised_metric": new_batch_metrics, "supervised": supervised_signal,
             "input_ks": input_drift, "group_metadata_available": False}
 

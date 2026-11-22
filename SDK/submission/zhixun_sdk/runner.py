@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 
 from .experience import make_event, selection_gain
+from .experiment_tracking import record_round
 from .improver import request_plan
 from .industrial import load_model, predict_rows, profile, verify_parent_code
 from .data_roles import DEFAULT_MODE, split_round
-from .monitoring import evidence, recent_reference_rows, supervised_window_rows
+from .monitoring import (available_monitoring_history, evidence, performance_history_settings,
+                         recent_reference_rows, select_performance_history)
 from .platform_data import receive_public
 from .successor import RoundDecision, ensure_model_receipt, finish_round, settle_round
 from .system_state import digest, read_state
@@ -58,24 +61,31 @@ def run_round(rnd) -> None:
                                  state, public_data, task_config["classes"])
         feature_cache = public_data.feature_cache  # 本轮审核得到的特征缓存，不写入继承状态。
         # K-S 对比近期两个已到达批次，不随父模型是否晋升改变参考样本的来源。
-        reference_rows, reference_source = recent_reference_rows(
+        ks_reference_rows, ks_reference_source = recent_reference_rows(
+            round_data.training_rows, state["first_seen"], rnd.round_index)
+        # 可用历史包含父模型上线后的全部既往监测行；本轮实际参照按模式选取。
+        available_history_rows = available_monitoring_history(
             round_data.training_rows, state["first_seen"], rnd.round_index,
-            round_data.selection_rows)
-        # 监督窗口只汇总当前父模型上线后最近三个已到达批次的训练角色行。
-        performance_rows = (supervised_window_rows(
-            round_data.training_rows, state["first_seen"], rnd.round_index,
-            state.get("parent_start_round", 0)) if round_data.monitor_rows else [])
+            state.get("parent_start_round", 0))
+        history_mode, max_history_batches = performance_history_settings()
+        performance_reference_rows, history_summary = select_performance_history(
+            available_history_rows, state["first_seen"], history_mode, max_history_batches)
+        if not round_data.monitor_rows:
+            performance_reference_rows = []  # 本轮没有监测新行时不重算既往父模型预测。
+            history_summary["selected_rounds"] = []
+            history_summary["selected_rows"] = 0
         # 审核过但本轮不会参与预测或 K-S 参考的旧行不再占用缓存。
         needed_feature_ids = {row["id"] for rows in (round_data.monitor_rows,
                               round_data.selection_rows, round_data.gate_rows,
-                              reference_rows, performance_rows) for row in rows}
+                              ks_reference_rows, performance_reference_rows) for row in rows}
         feature_cache.retain(needed_feature_ids)
-        round_evidence = evidence(rnd.dataset_key, round_data.monitor_rows, reference_rows,
-                                  round_data.selection_rows, parent_checkpoint,
-                                  task_config["classes"], predict_rows, feature_cache,
-                                  reference_source, performance_rows)
+        round_evidence = evidence(rnd.dataset_key, round_data.monitor_rows,
+                                  ks_reference_rows, performance_reference_rows,
+                                  parent_checkpoint, task_config["classes"], predict_rows,
+                                  feature_cache, ks_reference_source)
         round_evidence["parent_sha256"] = parent_sha
         round_evidence["data_roles"] = round_data.role_summary
+        round_evidence["monitoring_history"] = history_summary
         # plan_result 同时包含合法方案和平台模型调用回执；非法方案也要完成保留决定。
         plan_result = request_plan(rnd, round_evidence, state["events"], task_config)
         plan = plan_result.plan
@@ -86,7 +96,7 @@ def run_round(rnd) -> None:
             finalizing = True
             decision = RoundDecision(event, rnd.parent.artifact_id, parent_sha,
                                      None, None, None, reason, plan_trace)
-            settle_round(rnd, state, work_dir, decision, history)
+            settle_round(rnd, state, work_dir, decision, history, round_evidence)
             return
         if plan["action"] == "NoTrain":
             reason = f"本轮不训练：{plan['reason']}"
@@ -94,7 +104,7 @@ def run_round(rnd) -> None:
             finalizing = True
             decision = RoundDecision(event, rnd.parent.artifact_id, parent_sha,
                                      None, None, plan, reason, plan_trace)
-            settle_round(rnd, state, work_dir, decision, history)
+            settle_round(rnd, state, work_dir, decision, history, round_evidence)
             return
 
         # Target 产出检查点和训练报告；Verifier 产出两级门控及平台候选 ID。
@@ -127,7 +137,7 @@ def run_round(rnd) -> None:
                                  candidate.pool_summary["training_ids"] if gate_result.accepted else None,
                                  gate_record, plan, reason, plan_trace)
         finalizing = True
-        settle_round(rnd, state, work_dir, decision, history)
+        settle_round(rnd, state, work_dir, decision, history, round_evidence)
     except Exception as error:
         if finalizing:
             raise
@@ -137,6 +147,14 @@ def run_round(rnd) -> None:
             event = make_event(rnd, parent_sha, round_evidence, plan, "FallbackKeep", reason)
             decision = RoundDecision(event, rnd.parent.artifact_id, parent_sha,
                                      None, None, plan, reason, plan_trace)
-            settle_round(rnd, state, work_dir, decision, history)
+            settle_round(rnd, state, work_dir, decision, history, round_evidence)
         else:
+            event = make_event(rnd, parent_sha, round_evidence, plan, "FallbackKeep", reason)
+            decision = RoundDecision(event, rnd.parent.artifact_id, parent_sha,
+                                     None, None, plan, reason, plan_trace)
+            try:
+                record_round(rnd, work_dir, decision, round_evidence)
+            except Exception as tracking_error:
+                print(f"第 {rnd.round_index} 轮 SwanLab 离线记录失败："
+                      f"{type(tracking_error).__name__}", file=sys.stderr)
             finish_round(rnd, rnd.parent.artifact_id, plan, reason, history)

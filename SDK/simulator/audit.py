@@ -93,12 +93,14 @@ class RoundAudit:
                 input_ks = evidence.get("input_ks") or {}
                 self.monitoring = {
                     "monitor_rows": evidence.get("new_rows"),
+                    "reference_rows": evidence.get("reference_rows"),
                     "supervised_rows": evidence.get("supervised_rows"),
                     "roles": evidence.get("data_roles"),
                     "supervised": evidence.get("supervised"),
                     "reference_metric": evidence.get("reference_metric"),
                     "current_metric": evidence.get("current_metric"),
                     "supervised_metric": evidence.get("supervised_metric"),
+                    "history": evidence.get("monitoring_history"),
                     "input_ks": {key: input_ks.get(key) for key in
                                  ("status", "is_drift", "drifted_features", "reference_rows", "current_rows")},
                 }
@@ -249,15 +251,24 @@ def round_review(summary: dict) -> str:
     if monitoring:
         signal = monitoring.get("supervised") or {}
         ks = monitoring.get("input_ks") or {}
-        level = {"insufficient": "证据不足", "safe": "正常", "warning": "预警",
+        history = monitoring.get("history") or {}
+        level = {"insufficient": "证据不足", "no_reference": "无可比历史", "safe": "正常", "warning": "预警",
                  "drift": "退化"}.get(signal.get("level"), signal.get("level"))
         ks_alarm = "证据不足" if ks.get("is_drift") is None else "是" if ks["is_drift"] else "否"
-        lines.extend(["", *_table(["监督信号", "K-S 报警", "父模型参考", "本轮新数据", "近批监督窗口"],
-                                    [[level, ks_alarm, _metric(monitoring.get("reference_metric")),
-                                      _metric(monitoring.get("current_metric")),
-                                      f"{monitoring.get('supervised_rows')} 行；"
-                                      f"{_metric(monitoring.get('supervised_metric'))}"]]),
-                      "", f"selection/gate 来源：{monitoring.get('selection_gate_source', '未记录')}。"])
+        # A 的阈值按前后两段共同覆盖的气体类别算 F1，不能直接展示全六类 Macro-F1 代替比较值。
+        if signal.get("compared_classes"):
+            reference_score = f"{monitoring.get('reference_rows')} 行；可比类别 F1 {signal['reference_f1']:.3f}"
+            current_score = f"{monitoring.get('supervised_rows')} 行；可比类别 F1 {signal['current_f1']:.3f}"
+        else:
+            reference_score = f"{monitoring.get('reference_rows')} 行；{_metric(monitoring.get('reference_metric'))}"
+            current_score = f"{monitoring.get('supervised_rows')} 行；{_metric(monitoring.get('supervised_metric'))}"
+        history_mode = "全部" if history.get("mode") == "all" else f"最近至多 {history.get('max_batches')} 批"
+        history_rounds = "、".join(str(number) for number in history.get("selected_rounds", [])) or "无"
+        lines.extend(["", *_table(["监督信号", "K-S 报警", "历史性能池", "本轮监测"],
+                                    [[level, ks_alarm, reference_score, current_score]]),
+                      "", f"历史监测：可用 {history.get('available_rows', 0)} 行；本轮采用{history_mode}，"
+                      f"所用批次：{history_rounds}。",
+                      f"selection/gate 来源：{monitoring.get('selection_gate_source', '未记录')}。"])
     lines.extend(["", "## 方案与训练", ""])
     plan = summary.get("plan")
     if plan:

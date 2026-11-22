@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 
+from .experiment_tracking import record_round
 from .system_state import save_state
 
 
@@ -23,7 +25,7 @@ class RoundDecision:
 
 
 def settle_round(rnd, state: dict, work_dir: Path, decision: RoundDecision,
-                 history: list[dict]) -> None:
+                 history: list[dict], round_evidence: dict | None = None) -> None:
     """把 ``RoundDecision`` 写入下一轮状态并提交 SDK 完成帧。
 
     采纳候选时继承其训练样本 ID 与检查点 SHA；保留父模型时不改活跃训练池。
@@ -42,6 +44,17 @@ def settle_round(rnd, state: dict, work_dir: Path, decision: RoundDecision,
         state["parent_start_round"] = rnd.round_index
     if decision.gate_record is not None:
         state.setdefault("gate_ledger", []).append(decision.gate_record)
+    try:
+        tracking_receipt = record_round(rnd, work_dir, decision, round_evidence)
+    except Exception as error:
+        tracking_receipt = {"round": rnd.round_index, "status": "failed",
+                            "error_type": type(error).__name__}
+    state.setdefault("experiment_records", []).append(tracking_receipt)
+    state["experiment_records"] = state["experiment_records"][-10:]
+    if tracking_receipt.get("status") != "recorded":
+        print(f"第 {rnd.round_index} 轮 SwanLab 离线记录失败："
+              f"{tracking_receipt.get('error_type', 'UnknownError')}",
+              file=sys.stderr)
     save_state(rnd, state, work_dir)
     finish_round(rnd, decision.selected_artifact_id, decision.plan, decision.reason, history)
 

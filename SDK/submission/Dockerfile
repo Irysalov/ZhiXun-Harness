@@ -13,7 +13,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY bundle/wheels/ /tmp/wheels/
 RUN echo "666dbfb6ec68962c033a450943ded891bed2d54e6755e35e5835d63f4f6931d5  /tmp/wheels/numpy-1.26.4-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl" | sha256sum -c - \
     && echo "39cb9c62e471b1bb3750066ecc3a3f3052b37751c7c3dfd0fd7e48900ed52982  /tmp/wheels/scipy-1.15.3-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl" | sha256sum -c - \
-    && python -m pip install --no-index --no-deps --no-cache-dir /tmp/wheels/*.whl \
+    && python -m pip install --no-index --find-links=/tmp/wheels --no-cache-dir \
+       numpy==1.26.4 scipy==1.15.3 swanlab==0.10.6 \
+    && python -m pip check \
     && rm -r /tmp/wheels
 
 # SDK 源码保持官方原样，训练和预测代码只放在独立选手目录。

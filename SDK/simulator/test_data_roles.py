@@ -23,8 +23,10 @@ from simulator.experiments import _group, load_public  # noqa: E402
 from simulator.run import prepare_snapshots  # noqa: E402
 from zhixun_sdk.data_roles import RoundData, assign_structured_roles, split_round  # noqa: E402
 from zhixun_sdk.industrial import FeatureCache, load_model, original_modules, predict_rows  # noqa: E402
-from zhixun_sdk.improver import request_plan  # noqa: E402
-from zhixun_sdk.monitoring import recent_reference_rows, supervised_window_rows  # noqa: E402
+from zhixun_sdk.improver import request_plan, validate_plan  # noqa: E402
+from zhixun_sdk.monitoring import (available_monitoring_history, evidence,
+                                   performance_history_settings, recent_reference_rows,
+                                   select_performance_history)  # noqa: E402
 from zhixun_sdk.platform_data import PublicData, receive_public  # noqa: E402
 from zhixun_sdk.strategy import build_context, rule_hint  # noqa: E402
 from zhixun_sdk.system_state import digest, save_state  # noqa: E402
@@ -134,26 +136,78 @@ class DataRoleTests(unittest.TestCase):
         rows = [{"id": f"round-{round_index}-{position}"}
                 for round_index in (1, 2, 4, 7) for position in range(3)]
         first_seen = {row["id"]: int(row["id"].split("-")[1]) for row in rows}
-        reference, source = recent_reference_rows(rows, first_seen, 8, rows[:3])
+        reference, source = recent_reference_rows(rows, first_seen, 8)
         self.assertEqual(source, "recent_arrivals")
         self.assertEqual({first_seen[row["id"]] for row in reference}, {4, 7})
-        initial, source = recent_reference_rows(rows[:3], first_seen, 1, rows[:3])
-        self.assertEqual((initial, source), (rows[:3], "selection"))
-        first_reference, source = recent_reference_rows(rows, first_seen, 2, rows[:3])
+        initial, source = recent_reference_rows(rows[:3], first_seen, 1)
+        self.assertEqual((initial, source), ([], "no_history"))
+        first_reference, source = recent_reference_rows(rows, first_seen, 2)
         self.assertEqual(source, "recent_arrivals")
         self.assertEqual({first_seen[row["id"]] for row in first_reference}, {1})
 
-    def test_supervised_window_accumulates_only_current_parent_arrivals(self):
-        """小批次可跨三批组成监督样本；父模型晋升后旧批次不再计入。"""
+    def test_performance_history_keeps_all_eligible_rows_and_selects_recent_or_all(self):
+        """可用历史完整保留；recent 仅限制本轮计算，all 使用全部既往批次。"""
         rows = [{"id": f"round-{number}-{position}"}
                 for number in (1, 2, 3, 4, 5, 7) for position in range(11)]
         first_seen = {row["id"]: int(row["id"].split("-")[1]) for row in rows}
-        window = supervised_window_rows(rows, first_seen, 7, 0)
-        self.assertEqual({first_seen[row["id"]] for row in window}, {4, 5, 7})
-        first_batch = supervised_window_rows(rows, first_seen, 1, 0)
-        self.assertEqual({first_seen[row["id"]] for row in first_batch}, {1})
-        after_promotion = supervised_window_rows(rows, first_seen, 7, 5)
-        self.assertEqual({first_seen[row["id"]] for row in after_promotion}, {7})
+        available = available_monitoring_history(rows, first_seen, 7, 0)
+        self.assertEqual({first_seen[row["id"]] for row in available}, {1, 2, 3, 4, 5})
+        recent, recent_summary = select_performance_history(available, first_seen, "recent", 3)
+        self.assertEqual(recent_summary["available_rounds"], [1, 2, 3, 4, 5])
+        self.assertEqual(recent_summary["selected_rounds"], [3, 4, 5])
+        self.assertEqual({first_seen[row["id"]] for row in recent}, {3, 4, 5})
+        full, full_summary = select_performance_history(available, first_seen, "all", 3)
+        self.assertEqual(full_summary["selected_rounds"], [1, 2, 3, 4, 5])
+        self.assertEqual(full, available)
+        after_promotion = available_monitoring_history(rows, first_seen, 7, 5)
+        self.assertEqual(after_promotion, [])
+        self.assertEqual(available_monitoring_history(rows, first_seen, 2, 0), rows[:11])
+        with patch.dict(os.environ, {"ZHIXUN_PERFORMANCE_HISTORY_MODE": "recent",
+                                 "ZHIXUN_PERFORMANCE_HISTORY_MAX_BATCHES": "2"}):
+            self.assertEqual(performance_history_settings(), ("recent", 2))
+        with patch.dict(os.environ, {"ZHIXUN_PERFORMANCE_HISTORY_MAX_BATCHES": "0"}):
+            with self.assertRaisesRegex(ValueError, "正整数"):
+                performance_history_settings()
+
+    def test_supervised_evidence_compares_only_monitor_rows(self):
+        """同一父模型比较历史监测行与本批新行，得到有时间含义的退化信号。"""
+        older = [{"id": f"older-{index}", "answer": 0} for index in range(20)]
+        recent = [{"id": f"recent-{index}", "answer": 0} for index in range(20)]
+        predicted_ids = []  # 记录预测器实际收到的样本，确保没有读取留出数据。
+
+        def predict_monitor(task_id, checkpoint, rows, feature_cache):
+            """模拟同一父模型在近期批次误差变大的预测。"""
+            predicted_ids.extend(row["id"] for row in rows)
+            return [{"outputs": {"value": 2 if row["id"].startswith("recent") else 1}}
+                    for row in rows]
+
+        with patch("zhixun_sdk.monitoring.ks_drift", return_value={"is_drift": False}):
+            result = evidence("B", recent, [], older, "parent", [], predict_monitor)
+            first_round = evidence("B", older, [], [], "parent", [], predict_monitor)
+        self.assertEqual(result["supervised"]["level"], "drift")
+        self.assertEqual((result["reference_metric"]["rmse"], result["supervised_metric"]["rmse"]),
+                         (1, 2))
+        self.assertEqual(set(predicted_ids), {row["id"] for row in older + recent})
+        self.assertEqual(first_round["supervised"]["level"], "no_reference")
+
+    def test_a_compares_only_classes_present_in_both_monitor_windows(self):
+        """A 的退化幅度只取两段都有足够标签的类别，避免类别构成变化误报警。"""
+        classes = ["gas-a", "gas-b", "gas-c"]
+        older = [{"id": f"older-{label}-{index}", "answer": label}
+                 for label in classes[:2] for index in range(10)]
+        recent = [{"id": f"recent-{label}-{index}", "answer": label}
+                  for label in classes[1:] for index in range(10)]
+
+        def predict_classes(task_id, checkpoint, rows, feature_cache):
+            """对两段各自真实类别预测正确，只测试类别覆盖差异。"""
+            return [{"outputs": [{"label": label, "score": int(label == row["answer"])}
+                                 for label in classes]} for row in rows]
+
+        with patch("zhixun_sdk.monitoring.ks_drift", return_value={"is_drift": False}):
+            result = evidence("A", recent, [], older, "parent", classes, predict_classes)
+        self.assertEqual(result["supervised"]["level"], "no_reference")
+        self.assertEqual(result["supervised"]["reason"], "class_overlap")
+        self.assertEqual(result["supervised"]["drop"], None)
 
 
 class PublicProjectionTests(unittest.TestCase):
@@ -489,6 +543,20 @@ class StrategyIsolationTests(unittest.TestCase):
         history = [{"supervised_level": "warning", "parent_sha256": "parent"}]
         self.assertTrue(rule_hint(current, history).startswith("Train"))
 
+    def test_no_reference_asks_model_to_decide_and_allows_checked_training(self):
+        """新父模型首个新批没有退化参照，但监督样本充分时可提交受门控的候选。"""
+        round_evidence = {"new_rows": 30, "supervised": {"level": "no_reference"},
+                          "data_roles": {"selection": 10, "gate": 10}}
+        proposed_plan = {"action": "Train", "reason": "本批误差较高，尝试一次续训并交由门控核验",
+                         "epochs": 1, "learning_rate": .003, "batch_size": 128,
+                         "pool_mode": "all-untrained", "history_mode": "full"}
+        task_config = {"learning_rate": .003, "batch_size": 128}
+        self.assertTrue(rule_hint(round_evidence, []).startswith("待判断"))
+        self.assertEqual(validate_plan(proposed_plan, round_evidence, task_config)["action"], "Train")
+        round_evidence["supervised"]["level"] = "insufficient"
+        with self.assertRaisesRegex(ValueError, "没有足够新监督证据"):
+            validate_plan(proposed_plan, round_evidence, task_config)
+
     def test_failed_repair_keeps_first_reply_in_plan_trace(self):
         """修复调用失败后仍保存首次原文及其真实调用号。"""
         attempts = []  # 测试用调用顺序，用于让第二次模型请求发生确定性超时。
@@ -508,6 +576,13 @@ class StrategyIsolationTests(unittest.TestCase):
         result = request_plan(rnd, round_evidence, [],
                               {"learning_rate": .001, "batch_size": 32})
         self.assertIsNone(result.plan)
+        first_system_message = attempts[0][0]["content"]  # 首次模型请求实际发送的系统说明。
+        first_user_context = json.loads(attempts[0][1]["content"])  # 同轮序列化后的结构化证据。
+        self.assertIn("monitoring_history.available_rounds", first_system_message)
+        self.assertIn("history_mode 与 monitoring_history.mode 不同", first_system_message)
+        self.assertIn("gate 结果不提供给你", first_system_message)
+        self.assertEqual(first_user_context["objective"]["metric"], "rmse")
+        self.assertEqual(result.trace["strategy_version"], "fixed-evidence-v5")
         self.assertEqual(result.trace["attempts"][0]["raw_text"], "非法方案")
         self.assertEqual(result.trace["attempts"][0]["call_id"], "real-call-1")
         self.assertEqual(result.trace["attempts"][1]["validation"], "call_failed")
