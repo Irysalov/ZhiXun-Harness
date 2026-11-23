@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
 SDK_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SDK_ROOT))
 sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.2"))
@@ -19,17 +21,20 @@ sys.path.insert(0, str(SDK_ROOT / "submission"))
 from simulator.host import (PYTRIO_MODEL_ID, PYTRIO_MODEL_IDS, SimulatedPlatform, baseline_fixture_root,
                             source_manifest, verify_local_sources)  # noqa: E402
 from simulator.audit import RoundAudit  # noqa: E402
-from simulator.experiments import _group, load_public  # noqa: E402
+from simulator.experiments import (_group, grouped_arrival_batches, load_public,
+                                   score_group_names)  # noqa: E402
 from simulator.run import prepare_snapshots  # noqa: E402
 from zhixun_sdk.data_roles import RoundData, assign_structured_roles, split_round  # noqa: E402
+from zhixun_sdk.experience import summarize_round  # noqa: E402
 from zhixun_sdk.industrial import FeatureCache, load_model, original_modules, predict_rows  # noqa: E402
 from zhixun_sdk.improver import request_plan, validate_plan  # noqa: E402
 from zhixun_sdk.monitoring import (available_monitoring_history, evidence,
                                    performance_history_settings, recent_reference_rows,
                                    select_performance_history)  # noqa: E402
 from zhixun_sdk.platform_data import PublicData, receive_public  # noqa: E402
-from zhixun_sdk.strategy import build_context, rule_hint  # noqa: E402
+from zhixun_sdk.strategy import build_context  # noqa: E402
 from zhixun_sdk.system_state import digest, save_state  # noqa: E402
+from zhixun_sdk.target import build_training_pool  # noqa: E402
 from zhixun_sdk.verifier import group_guard, local_gate, verify_candidate  # noqa: E402
 
 
@@ -37,7 +42,7 @@ class DataRoleTests(unittest.TestCase):
     """只测角色决策和累计恢复，不调用工业模型或平台网络。"""
 
     def test_default_split_uses_new_rows(self):
-        """未设置模式时，从新行划出独立的训练、selection 和 gate。"""
+        """未设置模式时，本轮新行约七成训练、三成共用评估 gate。"""
         rows = [{"id": f"sample-{index:02d}"} for index in range(20)]
         state = {}
         with patch.dict(os.environ, {}, clear=True):
@@ -46,10 +51,19 @@ class DataRoleTests(unittest.TestCase):
         self.assertEqual(divided.role_summary["mode"], "stable-three-way")
         self.assertEqual((len(divided.training_rows), len(divided.monitor_rows),
                           len(divided.pending_training_rows)), (14, 14, 14))
-        self.assertEqual((len(divided.selection_rows), len(divided.gate_rows)), (3, 3))
+        self.assertEqual((len(divided.selection_rows), len(divided.gate_rows)), (0, 6))
         self.assertFalse({row["id"] for row in divided.training_rows} &
                          ({row["id"] for row in divided.selection_rows} |
                           {row["id"] for row in divided.gate_rows}))
+
+    def test_next_round_uses_previously_selected_train_fraction(self):
+        """模型本轮设定的比例只改变后续首次到达行的角色。"""
+        rows = [{"id": f"new-{index}"} for index in range(20)]
+        state = {"next_train_fraction": .5}
+        with patch.dict(os.environ, {}, clear=True):
+            divided = split_round("B", 2, state, PublicData(rows, [], rows, rows), [])
+        self.assertEqual((len(divided.monitor_rows), len(divided.gate_rows)), (10, 10))
+        self.assertEqual(divided.role_summary["train_fraction"], .5)
 
     def test_fixed_validation_remains_selectable(self):
         """显式选择旧分支时，全部新行仍可训练。"""
@@ -71,7 +85,7 @@ class DataRoleTests(unittest.TestCase):
                                   PublicData(rows, validation, rows, rows), [])
         self.assertEqual(len(divided.monitor_rows), 14)
         self.assertEqual(len(divided.training_rows), 14)
-        self.assertEqual((len(divided.selection_rows), len(divided.gate_rows)), (3, 3))
+        self.assertEqual((len(divided.selection_rows), len(divided.gate_rows)), (0, 6))
 
     def test_small_new_batch_does_not_borrow_old_validation(self):
         """新批不足以形成留出集时，默认保留空集，不借用旧验证行。"""
@@ -80,8 +94,8 @@ class DataRoleTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             divided = split_round("B", 1, {},
                                   PublicData(rows, old_validation, rows, rows), [])
-        self.assertEqual((len(divided.selection_rows), len(divided.gate_rows)), (0, 0))
-        self.assertEqual(len(divided.monitor_rows), 4)
+        self.assertEqual((len(divided.selection_rows), len(divided.gate_rows)), (0, 1))
+        self.assertEqual(len(divided.monitor_rows), 3)
 
     def test_simulator_first_round_excludes_baseline_train(self):
         """模拟平台的首轮 train 只含第一批新行，不混入基线已训数据。"""
@@ -100,8 +114,8 @@ class DataRoleTests(unittest.TestCase):
         self.assertEqual(roles[rows[0]["id"]], "unused")
         self.assertEqual(roles[rows[1]["id"]], "train")
         self.assertEqual(roles[rows[14]["id"]], "unused")
-        self.assertEqual(roles[rows[15]["id"]], "selection")
-        self.assertEqual(roles[rows[17]["id"]], "unused")
+        self.assertEqual(roles[rows[15]["id"]], "gate")
+        self.assertEqual(roles[rows[17]["id"]], "gate")
         self.assertEqual(roles[rows[18]["id"]], "gate")
         self.assertEqual(roles[rows[20]["id"]], "unused")
 
@@ -114,7 +128,8 @@ class DataRoleTests(unittest.TestCase):
             divided = split_round("C", 2, state,
                                   PublicData(initial, validation, initial, initial), [])
             heldout = state["heldout_roles"].copy()
-            self.assertTrue(divided.selection_rows and divided.gate_rows)
+            self.assertTrue(divided.gate_rows)
+            self.assertFalse(divided.selection_rows)
             self.assertFalse(set(heldout) & {row["id"] for row in divided.training_rows})
             self.assertFalse(set(heldout) & {row["id"] for row in divided.pending_training_rows})
             later = [{"id": f"fd001_train_u{unit:04d}_c00003"} for unit in range(1, 11)]
@@ -181,7 +196,8 @@ class DataRoleTests(unittest.TestCase):
             return [{"outputs": {"value": 2 if row["id"].startswith("recent") else 1}}
                     for row in rows]
 
-        with patch("zhixun_sdk.monitoring.ks_drift", return_value={"is_drift": False}):
+        with (patch("zhixun_sdk.monitoring.ks_drift", return_value={"is_drift": False}),
+              patch("zhixun_sdk.monitoring.analyze_visible_data", return_value={})):
             result = evidence("B", recent, [], older, "parent", [], predict_monitor)
             first_round = evidence("B", older, [], [], "parent", [], predict_monitor)
         self.assertEqual(result["supervised"]["level"], "drift")
@@ -203,7 +219,8 @@ class DataRoleTests(unittest.TestCase):
             return [{"outputs": [{"label": label, "score": int(label == row["answer"])}
                                  for label in classes]} for row in rows]
 
-        with patch("zhixun_sdk.monitoring.ks_drift", return_value={"is_drift": False}):
+        with patch("zhixun_sdk.monitoring.ks_drift", return_value={"is_drift": False}), \
+             patch("zhixun_sdk.monitoring.analyze_visible_data", return_value={}):
             result = evidence("A", recent, [], older, "parent", classes, predict_classes)
         self.assertEqual(result["supervised"]["level"], "no_reference")
         self.assertEqual(result["supervised"]["reason"], "class_overlap")
@@ -363,7 +380,8 @@ class LocalAuditTests(unittest.TestCase):
             self.assertEqual(summary["model_replies"][0]["purpose"], "首次方案")
             self.assertEqual(summary["plan_audit"]["attempts"][0]["validation"], "accepted")
             state = json.loads((root / "round-01" / "saved_state" / "zhixun_state.json").read_text(encoding="utf-8"))
-            self.assertEqual(state["plan_traces"][0]["attempts"][0]["call_id"], "mock-1-1")
+            self.assertEqual(state["plan_traces"][0]["plan_requests"][0]["attempts"][0]["call_id"],
+                             "mock-1-1")
             transcript = json.loads((logs / summary["model_replies"][0]["file"]).read_text(encoding="utf-8"))
             self.assertIn('"action": "NoTrain"',
                           transcript["response"]["choices"][0]["message"]["content"])
@@ -390,11 +408,11 @@ class LocalAuditTests(unittest.TestCase):
             summary = json.loads((logs / "summary.json").read_text(encoding="utf-8"))
             self.assertIsNone(summary["plan"])
             self.assertEqual([item["purpose"] for item in summary["model_replies"]],
-                             ["首次方案", "格式修复"])
-            self.assertEqual(len(summary["model_call_ids"]), 2)
+                             ["首次方案", "格式修复", "经验诊断"])
+            self.assertEqual(len(summary["model_call_ids"]), 3)
             self.assertEqual([item["validation"] for item in summary["plan_audit"]["attempts"]],
                              ["rejected", "rejected"])
-            for item in summary["model_replies"]:
+            for item in summary["model_replies"][:2]:
                 transcript = json.loads((logs / item["file"]).read_text(encoding="utf-8"))
                 self.assertEqual(transcript["response"]["choices"][0]["message"]["content"],
                                  "不是有效的方案 JSON")
@@ -469,6 +487,34 @@ class LocalAuditTests(unittest.TestCase):
             self.assertIsNotNone(summary["gate"]["candidate_artifact_id"])
             self.assertIsNotNone(summary["training"])
 
+    def test_rejected_trial_is_revised_from_same_parent(self):
+        """首个候选被拒后，模型读到失败反馈并从同一父检查点再试一次。"""
+        train, validation = self._public_rows("B")
+        original_gate = local_gate
+        attempts = []  # 记录本轮门控被调用次数；第一回只模拟拒绝。
+
+        def reject_once(*args, **kwargs):
+            """首个候选返回可审阅拒绝，第二个候选使用真实指标判断。"""
+            result = original_gate(*args, **kwargs)
+            attempts.append(result)
+            return {**result, "accepted": False, "reason": "测试首次拒绝"} if len(attempts) == 1 else result
+
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            root = Path(temporary) / "platform"
+            platform = SimulatedPlatform("B", [train], validation, root, model_action="Train")
+            with patch("zhixun_sdk.verifier.local_gate", side_effect=reject_once):
+                result = platform.run_round(1)
+            state = json.loads((root / "round-01" / "saved_state" /
+                                "zhixun_state.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(attempts), 2)
+            self.assertEqual(result["selected_artifact_id"], "candidate-1-2")
+            self.assertEqual(len(state["events"][-1]["trial_results"]), 2)
+            self.assertEqual(len(state["plan_traces"][-1]["plan_requests"]), 2)
+            reports = list((root / "round-01" / "workspace").glob("zhixun-*/trial-*/candidate/training.json"))
+            parent_hashes = {json.loads(path.read_text(encoding="utf-8"))["parent_checkpoint_sha256"]
+                             for path in reports}
+            self.assertEqual(len(parent_hashes), 1)
+
 
 class SourceIdentityTests(unittest.TestCase):
     """本地运行必须能指出实际源码，并在混用项目副本时提前拒绝。"""
@@ -496,11 +542,109 @@ class SourceIdentityTests(unittest.TestCase):
                 verify_local_sources(SDK_ROOT)
 
 
+class TrainingExtensionTests(unittest.TestCase):
+    """核验新旧选样比例、AdamW 计算及 KL 续训的真实执行。"""
+
+    def test_adaptive_normalization_keeps_parent_predictions_before_training(self):
+        """三任务换算归一化后保留父预测、步数和可重载的优化器状态。"""
+        features = np.asarray([[index / 5, (index % 4) / 3]
+                               for index in range(16)], dtype=np.float64)
+        for task_id in ("A", "B", "C"):
+            with self.subTest(task=task_id):
+                module, _ = original_modules(task_id)
+                classification = task_id == "A"
+                labels = (np.asarray([index % 2 for index in range(len(features))])
+                          if classification else np.arange(len(features), dtype=np.float64) + 10)
+                model = module.Model(
+                    "classification" if classification else "regression",
+                    ["feature-a", "feature-b"], ["gas-a", "gas-b"] if classification else [],
+                    features, labels, hidden=4, seed=42, learning_rate=.01, batch_size=8)
+                model.fit(features, labels, 1)
+                parent_predictions = model.predict(features).copy()
+                parent_steps = model.meta["steps"]
+                new_features = features + np.asarray([.4, -.2])
+                new_labels = labels if classification else labels + 3
+                update = model.adapt_normalization(new_features, new_labels, .5)
+                np.testing.assert_allclose(model.predict(features), parent_predictions, atol=1e-12)
+                self.assertEqual(model.meta["steps"], parent_steps)
+                self.assertEqual(model.meta["optimizer_reset_step"], parent_steps)
+                self.assertTrue(update["optimizer_restarted"])
+                self.assertTrue(all(not np.any(moment) for moment in model.first.values()))
+                with tempfile.TemporaryDirectory(dir=SDK_ROOT) as directory:
+                    checkpoint = Path(directory) / "checkpoint.npz"
+                    model.save(checkpoint)
+                    restored = module.Model.load(checkpoint)
+                    np.testing.assert_allclose(restored.predict(features), parent_predictions, atol=1e-12)
+                    restored.fit(new_features, new_labels, 1)
+                    self.assertGreater(restored.meta["steps"], parent_steps)
+                    self.assertTrue(np.isfinite(restored.predict(new_features)).all())
+
+    def test_pool_ratio_selects_only_visible_old_and_new_rows(self):
+        """旧/新比为 1 时精确回放对应数量，重新执行得到相同 ID。"""
+        old = [{"id": f"old-{index}"} for index in range(20)]
+        new = [{"id": f"new-{index}"} for index in range(10)]
+        state = {"historical_ids": [row["id"] for row in old],
+                 "first_seen": {row["id"]: 2 for row in new}, "events": []}
+        plan = {"pool_mode": "all-untrained", "new_data_fraction": .5,
+                "old_new_ratio": 1.0}
+        first, summary = build_training_pool(old + new, new, state, plan, 2, "parent")
+        second, _ = build_training_pool(old + new, new, state, plan, 2, "parent")
+        self.assertEqual((summary["selected_old"], summary["selected_new"]), (5, 5))
+        self.assertEqual([row["id"] for row in first], [row["id"] for row in second])
+        self.assertFalse({row["id"] for row in first} - {row["id"] for row in old + new})
+
+    def test_adamw_decay_and_kl_fit_use_parent_state(self):
+        """AdamW 只在权重上增加解耦衰减，KL 候选保留真实父模型继续训练。"""
+        model_module, _ = original_modules("A")
+        x = np.asarray([[index / 10, (index % 3) / 3] for index in range(12)], dtype=np.float64)
+        y = np.asarray([index % 2 for index in range(12)], dtype=np.int64)
+
+        def fresh_model():
+            """产生相同初始参数和随机种子的两份工业模型。"""
+            return model_module.Model("classification", ["a", "b"], ["gas-a", "gas-b"],
+                                      x, y, hidden=4, seed=42, learning_rate=.01, batch_size=12)
+
+        adam, adamw, teacher = fresh_model(), fresh_model(), fresh_model()
+        original_weight = adam.params["w1"].copy()
+        adam.meta.update(optimizer="Adam", weight_decay=0)
+        adamw.meta.update(optimizer="AdamW", weight_decay=.1)
+        adam.fit(x, y, 1)
+        adamw.fit(x, y, 1)
+        np.testing.assert_allclose(adamw.params["w1"] - adam.params["w1"],
+                                   -.01 * .1 * original_weight, atol=1e-12)
+        np.testing.assert_allclose(adamw.params["b1"], adam.params["b1"], atol=1e-12)
+        teacher.meta.update(optimizer="AdamW", weight_decay=.01,
+                            regularization="kl", regularization_strength=.5)
+        teacher.fit(x, y, 1, parent_model=fresh_model())
+        self.assertTrue(np.isfinite(teacher.predict(x)).all())
+
+    def test_experience_does_not_claim_missing_class_improved(self):
+        """gate 不含某类时，回流经验只能说明无法评估该类。"""
+        evaluation = {"metric": "macro_f1", "parent": .4, "candidate": .7,
+                      "gain": .3, "parent_metrics": {"accuracy": .5},
+                      "candidate_metrics": {"accuracy": .8,
+                                            "class_f1": {"gas-a": .9, "gas-b": 0},
+                                            "class_support": {"gas-a": 10}}}
+        event = {"round": 2, "trial_results": [{"attempt": 1, "accepted": True,
+                                                 "evaluation": evaluation}],
+                 "decision": "CandidateAccepted", "supervised_level": "no_reference"}
+
+        def model(messages, **kwargs):
+            """只选择程序列出的可核对线索。"""
+            return SimpleNamespace(text=json.dumps({"hypothesis_codes": ["missing_gate_class"],
+                                                    "next_adjustments": []}), call_id="mock-summary")
+
+        summary, trace = summarize_round(SimpleNamespace(model=model, max_output_tokens=512), event)
+        self.assertEqual(trace["validation"], "accepted")
+        self.assertTrue(any("无法判断该类是否改善" in fact for fact in summary["observations"]))
+        self.assertFalse(any("修复" in fact for fact in summary["observations"]))
+
+
 class StrategyIsolationTests(unittest.TestCase):
     """旧状态也必须先过滤，才能进入后续轮次的模型提示。"""
 
     def test_gate_result_in_old_event_is_absent_from_model_context(self):
-        """门控结论、理由和数值均不属于可回流的历史经验。"""
+        """只回流显式的候选结果摘要，不回流旧事件中任意塞入的明细。"""
         previous_event = {"round": 1, "parent_sha256": "old-parent", "new_rows": 30,
                           "supervised_level": "warning", "ks_alarm": True,
                           "plan": {"action": "Train", "reason": "监测到性能下降"},
@@ -508,11 +652,13 @@ class StrategyIsolationTests(unittest.TestCase):
                           "reason": "GATE_PRIVATE_RESULT", "gate_metrics": {"rmse": 12345}}
         evidence = {"supervised": {"level": "insufficient"},
                     "input_ks": {"is_drift": False}, "parent_sha256": "current-parent"}
-        context = build_context(SimpleNamespace(dataset_key="B", round_index=2), evidence,
-                                [previous_event], {"learning_rate": 0.001, "batch_size": 32})
+        rnd = SimpleNamespace(dataset_key="B", round_index=2, wall_seconds=600,
+                              max_output_tokens=1024)
+        context = build_context(rnd, evidence, [previous_event],
+                                {"learning_rate": 0.001, "batch_size": 32}, {})
         visible = context["recent_experience"][0]
         self.assertEqual(set(visible), {"round", "new_rows", "supervised_level", "ks_alarm",
-                                        "plan", "selection_gain"})
+                                        "plan", "selection_gain", "decision", "trial_results"})
         self.assertNotIn("GATE_PRIVATE_RESULT", json.dumps(context, ensure_ascii=False))
         self.assertNotIn("12345", json.dumps(context, ensure_ascii=False))
 
@@ -536,25 +682,47 @@ class StrategyIsolationTests(unittest.TestCase):
             self.assertIn("[已隐藏密钥]", stored)
 
     def test_ks_alarm_alone_does_not_trigger_training(self):
-        """高频 K-S 报警只辅助诊断；固定规则等待监督退化重复或严重。"""
-        current = {"supervised": {"level": "drift", "severe": False},
-                   "input_ks": {"is_drift": True}, "parent_sha256": "parent"}
-        self.assertTrue(rule_hint(current, []).startswith("NoTrain"))
-        history = [{"supervised_level": "warning", "parent_sha256": "parent"}]
-        self.assertTrue(rule_hint(current, history).startswith("Train"))
+        """K-S 与监督分级不作为 Train 的代码前置门槛。"""
+        plan = {"action": "Train", "reason": "尝试修复弱类", "epochs": 2,
+                "learning_rate": .003, "batch_size": 32, "pool_mode": "all-untrained"}
+        for level, alarm in (("safe", False), ("drift", True), ("no_reference", None)):
+            evidence = {"supervised": {"level": level}, "input_ks": {"is_drift": alarm},
+                        "data_roles": {"pending_train": 10, "gate": 5}}
+            self.assertEqual(validate_plan(plan, evidence, {"task": "classification"})["action"], "Train")
+
+    def test_plan_accepts_explicit_full_replay_and_matching_version(self):
+        """模型回显版本并用 JSON null 表示完整旧池时，仍得到可执行方案。"""
+        plan = {"version": "sdk-plan-v3", "action": "Train", "reason": "继续适应本批",
+                "epochs": 3, "learning_rate": .001, "batch_size": 32,
+                "pool_mode": "all-untrained", "old_new_ratio": None}
+        evidence = {"data_roles": {"pending_train": 10, "gate": 4}}
+        result = validate_plan(plan, evidence, {"task": "regression"})
+        self.assertEqual(result["version"], "sdk-plan-v3")
+        self.assertEqual(result["normalization_blend"], 0.0)
+        self.assertIsNone(result["old_new_ratio"])
+        plan["normalization_blend"] = .25
+        self.assertEqual(validate_plan(plan, evidence, {"task": "regression"})["normalization_blend"], .25)
+        plan["normalization_blend"] = 1.1
+        with self.assertRaisesRegex(ValueError, "normalization_blend"):
+            validate_plan(plan, evidence, {"task": "regression"})
+        plan["normalization_blend"] = .25
+        plan["version"] = "unknown-plan"
+        with self.assertRaisesRegex(ValueError, "version 只能"):
+            validate_plan(plan, evidence, {"task": "regression"})
 
     def test_no_reference_asks_model_to_decide_and_allows_checked_training(self):
         """新父模型首个新批没有退化参照，但监督样本充分时可提交受门控的候选。"""
         round_evidence = {"new_rows": 30, "supervised": {"level": "no_reference"},
-                          "data_roles": {"selection": 10, "gate": 10}}
+                          "data_roles": {"pending_train": 20, "gate": 10}}
         proposed_plan = {"action": "Train", "reason": "本批误差较高，尝试一次续训并交由门控核验",
                          "epochs": 1, "learning_rate": .003, "batch_size": 128,
-                         "pool_mode": "all-untrained", "history_mode": "full"}
-        task_config = {"learning_rate": .003, "batch_size": 128}
-        self.assertTrue(rule_hint(round_evidence, []).startswith("待判断"))
+                         "pool_mode": "all-untrained"}
+        task_config = {"task": "classification", "learning_rate": .003, "batch_size": 128}
         self.assertEqual(validate_plan(proposed_plan, round_evidence, task_config)["action"], "Train")
         round_evidence["supervised"]["level"] = "insufficient"
-        with self.assertRaisesRegex(ValueError, "没有足够新监督证据"):
+        self.assertEqual(validate_plan(proposed_plan, round_evidence, task_config)["action"], "Train")
+        round_evidence["data_roles"]["gate"] = 0
+        with self.assertRaisesRegex(ValueError, "没有可训练新行或可评估"):
             validate_plan(proposed_plan, round_evidence, task_config)
 
     def test_failed_repair_keeps_first_reply_in_plan_trace(self):
@@ -570,19 +738,18 @@ class StrategyIsolationTests(unittest.TestCase):
 
         rnd = SimpleNamespace(model=model, model_name="mock", dataset_key="B",
                               round_index=2, max_output_tokens=1024,
-                              frame={"prompt_version": "test-v1"})
+                              prompt_version="test-v1", wall_seconds=600)
         round_evidence = {"new_rows": 30, "supervised": {"level": "safe"},
                           "input_ks": {"is_drift": False}, "parent_sha256": "parent"}
         result = request_plan(rnd, round_evidence, [],
-                              {"learning_rate": .001, "batch_size": 32})
+                              {"task": "regression", "learning_rate": .001, "batch_size": 32}, {})
         self.assertIsNone(result.plan)
         first_system_message = attempts[0][0]["content"]  # 首次模型请求实际发送的系统说明。
         first_user_context = json.loads(attempts[0][1]["content"])  # 同轮序列化后的结构化证据。
-        self.assertIn("monitoring_history.available_rounds", first_system_message)
-        self.assertIn("history_mode 与 monitoring_history.mode 不同", first_system_message)
-        self.assertIn("gate 结果不提供给你", first_system_message)
+        self.assertIn("K-S 和监督指标是参考证据", first_system_message)
+        self.assertIn("next_train_fraction", first_user_context["plan_options"])
         self.assertEqual(first_user_context["objective"]["metric"], "rmse")
-        self.assertEqual(result.trace["strategy_version"], "fixed-evidence-v5")
+        self.assertEqual(result.trace["strategy_version"], "evidence-and-trials-v2")
         self.assertEqual(result.trace["attempts"][0]["raw_text"], "非法方案")
         self.assertEqual(result.trace["attempts"][0]["call_id"], "real-call-1")
         self.assertEqual(result.trace["attempts"][1]["validation"], "call_failed")
@@ -675,16 +842,38 @@ class GateCalibrationTests(unittest.TestCase):
         self.assertTrue(result["accepted"])
 
     def test_rotated_scoring_groups_are_disjoint(self):
-        """轮换评分组不与其他评分组或本轮可下发数据共享来源。"""
+        """十一份随机折按样本或设备隔离，不把封存行再次下发。"""
         for task in ("A", "B", "C"):
-            # 每组先由完整来源构成，比较时只读取评分组的来源键。
             scoring_groups = []
             for score_fold in (0, 1):
                 _, _, available, scoring = load_public(task, score_fold)
-                selected = {_group(task, row) for row in scoring}
-                self.assertFalse(selected & {_group(task, row) for row in available})
+                selected = {row["id"] for row in scoring}
+                self.assertFalse(selected & {row["id"] for row in available})
                 scoring_groups.append(selected)
             self.assertFalse(scoring_groups[0] & scoring_groups[1])
+
+    def test_task_grouped_score_and_ten_arrivals_do_not_overlap(self):
+        """整组封存时，十轮只包含剩余行；C 每轮均有四工况的完整发动机。"""
+        expected_groups = {"A": 8, "B": 3, "C": 11}
+        for task in ("A", "B", "C"):
+            _, _, available, scoring = load_public(task, 1, 20261123, "task-grouped")
+            group_names = score_group_names(task, available + scoring)
+            arrivals = grouped_arrival_batches(task, available, 20261123, 1)
+            self.assertEqual(len(group_names), expected_groups[task])
+            self.assertEqual(len(arrivals), 10)
+            self.assertTrue(all(arrivals))
+            self.assertEqual({row["id"] for batch in arrivals for row in batch},
+                             {row["id"] for row in available})
+            self.assertFalse({row["id"] for row in scoring} &
+                             {row["id"] for batch in arrivals for row in batch})
+            if task in ("A", "B"):
+                self.assertEqual({_group(task, row) for row in scoring}, {group_names[1]})
+            else:
+                scored_engines = {_group(task, row) for row in scoring}
+                self.assertFalse(scored_engines & {_group(task, row) for row in available})
+                for batch in arrivals:
+                    self.assertEqual({_group(task, row).split(":")[0] for row in batch},
+                                     {"fd001", "fd002", "fd003", "fd004"})
 
 
 if __name__ == "__main__":

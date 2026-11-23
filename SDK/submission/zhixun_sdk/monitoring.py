@@ -10,6 +10,7 @@ import os
 import numpy as np
 from scipy.stats import ks_2samp
 
+from .analysis_tools import analyze_visible_data
 from .industrial import FeatureCache, original_modules
 
 
@@ -192,9 +193,12 @@ def evidence(task_id: str, new_rows: list[dict], ks_reference_rows: list[dict],
                                        else "safe"),
                              "drop": performance_drop,
                              "severe": window_rmse >= max(reference_rmse * 1.30, reference_rmse + 2)}
+    analysis_tools = analyze_visible_data(task_id, new_rows, ks_reference_rows, new_outputs,
+                                          classes, parent_checkpoint, feature_cache)
     return {"new_rows": len(new_rows), "reference_rows": len(performance_reference_rows),
             "reference_metric": reference_metrics, "current_metric": new_batch_metrics,
             "supervised_rows": len(new_rows),
             "supervised_metric": new_batch_metrics, "supervised": supervised_signal,
-            "input_ks": input_drift, "group_metadata_available": False}
+            "input_ks": input_drift, "analysis_tools": analysis_tools,
+            "group_metadata_available": False}
 

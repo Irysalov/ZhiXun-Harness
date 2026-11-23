@@ -83,13 +83,18 @@ class RoundAudit:
             content = message.get("content", "")
             if isinstance(content, str) and content.startswith("本轮工业数据处理失败"):
                 purpose = "错误回退"
+            if isinstance(content, str) and content.startswith("上一个 JSON 无法执行"):
+                purpose = "格式修复"
             try:
                 context = json.loads(content)
             except (TypeError, ValueError):
                 break
             evidence = context.get("evidence") if isinstance(context, dict) else None
+            if isinstance(context, dict) and "diagnostic_request" in context:
+                purpose = "经验诊断"
             if isinstance(evidence, dict):
-                purpose = "首次方案" if not self.model_responses else "新方案"
+                purpose = ("候选失败后修正" if "previous_trial" in context else
+                           "首次方案" if not self.monitoring else "新方案")
                 input_ks = evidence.get("input_ks") or {}
                 self.monitoring = {
                     "monitor_rows": evidence.get("new_rows"),
@@ -162,8 +167,12 @@ class RoundAudit:
             self.monitoring["selection_gate_source"] = (
                 "本轮及历史新数据留出" if heldout.count("selection") == roles.get("selection") and
                 heldout.count("gate") == roles.get("gate") else "公开 validation 临时拆分")
-        reports = sorted((round_directory / "workspace").glob("zhixun-*/candidate/training.json"))
+        reports = sorted((round_directory / "workspace").glob("zhixun-*/trial-*/candidate/training.json"))
         training = json.loads(reports[-1].read_text(encoding="utf-8")) if reports else None
+        plan_requests = plan_trace.get("plan_requests", []) if plan_trace else []
+        plan_attempts = [attempt for request in plan_requests for attempt in request.get("attempts", [])]
+        gate_trials = gate.get("trials", []) if gate else []
+        last_gate = gate_trials[-1] if gate_trials else {}
         selected_id = record["selected_artifact_id"]
         decision = "采纳候选" if selected_id != self.parent_artifact_id else "保留父模型"
         self._event("round_confirmed", selected_artifact_id=selected_id, decision=decision)
@@ -172,22 +181,24 @@ class RoundAudit:
                 "parent_artifact_id": self.parent_artifact_id,
                 "data": self.data_counts, "monitoring": self.monitoring,
                 "model_call_ids": record.get("model_call_ids", []), "plan": event.get("plan"),
-                "plan_audit": ({"strategy_version": plan_trace.get("strategy_version"),
-                                "platform_prompt_version": plan_trace.get("platform_prompt_version"),
-                                "context_sha256": plan_trace.get("context_sha256"),
+                "plan_audit": ({"strategy_version": plan_requests[0].get("strategy_version") if plan_requests else None,
+                                "platform_prompt_version": plan_requests[0].get("platform_prompt_version") if plan_requests else None,
+                                "context_sha256": plan_requests[0].get("context_sha256") if plan_requests else None,
                                 "attempts": [{key: attempt.get(key) for key in
                                               ("purpose", "call_id", "validation", "error")}
-                                             for attempt in plan_trace["attempts"]]}
+                                             for attempt in plan_attempts]}
                                if plan_trace else None),
                 "model_replies": self._response_refs(),
                 "training": ({"report": {key: training.get(key) for key in
                                           ("initial_steps", "final_steps", "initial_epochs", "final_epochs",
                                            "learning_rate", "batch_size", "training_seconds",
                                            "validation_before", "validation_after")},
-                              "pool": gate.get("pool") if gate else None} if training else None),
-                "gate": ({"local": gate.get("local_gate"), "platform": gate.get("platform_gate"),
-                          "group": gate.get("group_gate"),
-                          "candidate_artifact_id": gate.get("candidate_artifact_id")} if gate else None),
+                              "pool": last_gate.get("pool")} if training else None),
+                "gate": ({"local": last_gate.get("evaluation"),
+                          "platform": last_gate.get("platform_measurement"),
+                          "group": last_gate.get("group_check"),
+                          "candidate_artifact_id": last_gate.get("candidate_artifact_id"),
+                          "trial_count": len(gate_trials)} if gate_trials else None),
                 "decision": {"result": decision, "selected_artifact_id": selected_id,
                              "reason": record.get("reason")},
                 "independent_score": ({"before": score_before, "after": score_after}
@@ -274,17 +285,17 @@ def round_review(summary: dict) -> str:
     if plan:
         lines.append(f"**{plan['action']}** · {plan.get('reason', '')}")
         if plan["action"] == "Train":
-            lines.extend(["", *_table(["epoch", "学习率", "批大小", "新数据范围", "旧数据回放"],
+            lines.extend(["", *_table(["epoch", "学习率", "批大小", "新数据范围", "旧/新回放比"],
                                         [[plan.get("epochs"), plan.get("learning_rate"),
                                           plan.get("batch_size"), plan.get("pool_mode"),
-                                          plan.get("history_mode")]])])
+                                          plan.get("old_new_ratio", "完整旧池")]])])
     else:
         lines.append("本轮没有通过校验的训练方案。")
     training = summary.get("training")
     if training:
         report = training["report"]
         pool = training.get("pool") or {}
-        lines.extend(["", *_table(["历史回放", "父模型未记录为已训", "续训步骤", "selection 训练前", "selection 训练后"],
+        lines.extend(["", *_table(["历史回放", "本轮选中新样本", "续训步骤", "gate 训练前", "gate 训练后"],
                                     [[pool.get("selected_old", "未记录"), pool.get("selected_new", "未记录"),
                                       f"{report['initial_steps']} → {report['final_steps']}",
                                       _metric(report["validation_before"]),

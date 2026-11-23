@@ -1,4 +1,4 @@
-"""为逐轮到达的新样本固定训练、selection 与 gate 角色。"""
+"""为逐轮到达的新样本固定监测/训练与 gate 角色。"""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ class RoundData:
     training_rows: list[dict]  # 排除留出行后，合法可训练的累计行。
     monitor_rows: list[dict]  # 本轮新到且分配为训练角色的更新前监测行。
     pending_training_rows: list[dict]  # 合法训练角色中，尚未进入已采纳训练历史的行。
-    selection_rows: list[dict]  # 训练器评估和候选筛选用，不能进入训练池。
+    selection_rows: list[dict]  # 仅旧 fixed-validation 实验分支使用；默认分支为空。
     gate_rows: list[dict]  # 上线门控用，不参与训练或生成方案。
     role_summary: dict  # 本轮划分模式和各用途数量，供记录与大模型参考。
 
@@ -42,17 +42,14 @@ def _engine_id(identity: str) -> str | None:
     return match.group(1) + ":" + match.group(2) if match else None
 
 
-def assign_stable_roles(rows: list[dict]) -> dict[str, str]:
-    """每个新批次按样本 ID 稳定分为约 70/15/15。"""
+def assign_stable_roles(rows: list[dict], train_fraction: float = .70) -> dict[str, str]:
+    """按样本 ID 稳定分配新批；默认 70% 监测/训练、30% 共用评估 gate。"""
     ranked = sorted(rows, key=lambda row: _id_hash(row["id"]))
     size = len(ranked)
-    if size < 7:
+    if size < 2:
         return {row["id"]: "train" for row in rows}
-    train_end = max(1, round(size * .70))
-    selection_end = max(train_end + 1, round(size * .85))
-    selection_end = min(selection_end, size - 1)
-    return {row["id"]: ("train" if index < train_end else
-                        "selection" if index < selection_end else "gate")
+    train_end = min(size - 1, max(1, round(size * train_fraction)))
+    return {row["id"]: ("train" if index < train_end else "gate")
             for index, row in enumerate(ranked)}
 
 
@@ -77,8 +74,7 @@ def assign_structured_roles(task_id: str, rows: list[dict]) -> dict[str, str] | 
             # 固定的二十快照周期可跨批次复现，角色交界处留一快照间隔。
             position = (int(match.group(2)) - 1) % 20
             role_by_id[row["id"]] = ("train" if 1 <= position <= 13 else
-                                     "selection" if 15 <= position <= 16 else
-                                     "gate" if 18 <= position <= 19 else "unused")
+                                     "gate" if 15 <= position <= 19 else "unused")
         return role_by_id
     engine_rows = defaultdict(list)  # 同一台发动机的全部可见循环共用一个角色。
     for row in rows:
@@ -99,10 +95,8 @@ def assign_structured_roles(task_id: str, rows: list[dict]) -> dict[str, str] | 
                 ordered_engines.append(ranked_engines[subset].pop(0))
     engine_count = len(ordered_engines)
     train_end = max(1, round(engine_count * .70)) if engine_count >= 4 else engine_count
-    selection_end = (min(engine_count - 1, max(train_end + 1, round(engine_count * .85)))
-                     if engine_count >= 4 else engine_count)
     for index, engine_key in enumerate(ordered_engines):
-        role = "train" if index < train_end else "selection" if index < selection_end else "gate"
+        role = "train" if index < train_end else "gate"
         role_by_id.update({sample_id: role for sample_id in engine_rows[engine_key]})
     return role_by_id
 
@@ -131,12 +125,16 @@ def split_round(task_id: str, round_index: int, state: dict,
         return RoundData(training_rows, newly_arrived_rows, pending_training_rows,
                          selection_rows, gate_rows,
                          {"mode": mode, "train": len(training_rows),
-                          "selection": len(selection_rows), "gate": len(gate_rows)})
+                          "selection": len(selection_rows), "gate": len(gate_rows),
+                          "pending_train": len(pending_training_rows),
+                          "new_train": len(newly_arrived_rows), "new_gate": 0,
+                          "train_fraction": None})
     heldout_roles = state.setdefault("heldout_roles", {})  # 首次分配后跨轮沿用的留出角色。
     # 平台公开 train 只含逐轮下发的新数据；首轮全部样本也要固定用途并监测。
     eligible_arrivals = newly_arrived_rows
+    train_fraction = state.get("next_train_fraction", .70)  # 上一轮方案只影响本轮首次下发的行。
     if mode == MODES[1]:
-        assigned_roles = assign_stable_roles(eligible_arrivals)
+        assigned_roles = assign_stable_roles(eligible_arrivals, train_fraction)
     else:
         if task_id == "C":
             remembered_engine_roles = state.setdefault("group_roles", {})
@@ -147,14 +145,14 @@ def split_round(task_id: str, round_index: int, state: dict,
                                if _engine_id(row["id"]) is not None and row["id"] not in known_roles]
             unrecognized_rows = [row for row in eligible_arrivals if _engine_id(row["id"]) is None]
             assigned_roles = assign_structured_roles(task_id, new_engine_rows) or {}
-            assigned_roles.update(assign_stable_roles(unrecognized_rows))
+            assigned_roles.update(assign_stable_roles(unrecognized_rows, train_fraction))
             assigned_roles.update(known_roles)
             for row in new_engine_rows:
                 remembered_engine_roles[_engine_id(row["id"])] = assigned_roles[row["id"]]
         else:
             assigned_roles = assign_structured_roles(task_id, eligible_arrivals)
         if assigned_roles is None:
-            assigned_roles = assign_stable_roles(eligible_arrivals)
+            assigned_roles = assign_stable_roles(eligible_arrivals, train_fraction)
     train_caps_json = os.environ.get("ZHIXUN_TRAIN_CAPS")
     if train_caps_json:
         train_caps_by_round = json.loads(train_caps_json)
@@ -173,7 +171,11 @@ def split_round(task_id: str, round_index: int, state: dict,
     selection_rows = [row for row in training_rows if heldout_roles.get(row["id"]) == "selection"]
     gate_rows = [row for row in training_rows if heldout_roles.get(row["id"]) == "gate"]
     role_summary = {
-        "mode": mode, "train": len(allowed_training_rows), "selection": len(selection_rows), "gate": len(gate_rows),
+        "mode": mode, "train": len(allowed_training_rows), "selection": len(selection_rows),
+        "gate": len(gate_rows), "pending_train": len(allowed_pending_rows),
+        "new_train": len(monitor_rows),
+        "new_gate": sum(role == "gate" for role in assigned_roles.values()),
+        "train_fraction": train_fraction,
         "heldout": len(heldout_roles), "unused": sum(role == "unused" for role in heldout_roles.values())}
     return RoundData(allowed_training_rows, monitor_rows, allowed_pending_rows,
                      selection_rows, gate_rows, role_summary)

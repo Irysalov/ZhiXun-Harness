@@ -33,6 +33,8 @@ def settle_round(rnd, state: dict, work_dir: Path, decision: RoundDecision,
     """
     state["last_round"] = rnd.round_index
     state["expected_parent_sha256"] = decision.selected_checkpoint_sha
+    if decision.plan and "next_train_fraction" in decision.plan:
+        state["next_train_fraction"] = decision.plan["next_train_fraction"]  # 下批首次到达时才分配新比例。
     state["events"].append(decision.event)
     state["events"] = state["events"][-10:]
     if decision.plan_trace is not None:
@@ -79,7 +81,8 @@ def ensure_model_receipt(rnd) -> None:
     for _ in range(2):
         try:
             rnd.model([{"role": "user", "content": "本轮工业数据处理失败。请确认收到任务，并仅回复“已收到”。"}],
-                      max_tokens=min(32, rnd.max_output_tokens), temperature=0)
+                      max_tokens=min(32, rnd.max_output_tokens), temperature=0,
+                      enable_thinking=False)
             return
         except Exception:
             continue

@@ -38,7 +38,10 @@ def metrics(model, data):
 
 
 def train_run(profile, train_path, validation_path, output, *, resume=None, epochs=None,
-              learning_rate=None, batch_size=None, seed=None, stage_id="baseline", label_provenance=None):
+              learning_rate=None, batch_size=None, seed=None, stage_id="baseline", label_provenance=None,
+              optimizer="AdamW", weight_decay=None, regularization="none",
+              regularization_strength=0.0, normalization_blend=None):
+    """从父检查点续训；仅用本次训练池更新候选归一化并记录实际训练配置。"""
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ValueError("output must be a new directory; previous rounds are never overwritten")
@@ -81,6 +84,19 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
         model.meta["learning_rate"] = learning_rate
     if batch_size is not None:
         model.meta["batch_size"] = batch_size
+    if weight_decay is None:
+        weight_decay = .01 if optimizer == "AdamW" else 0.0
+    model.meta["optimizer"] = optimizer  # AdamW 为新续训默认值；旧 checkpoint 的矩状态继续继承。
+    model.meta["weight_decay"] = weight_decay  # 只在 AdamW 下作用于两个权重矩阵。
+    model.meta["regularization"] = regularization  # none、l2 或 A 分类任务可用的 kl。
+    model.meta["regularization_strength"] = regularization_strength  # 正则化项的损失权重。
+    if optimizer == "Adam" and weight_decay != 0:
+        raise ValueError("Adam does not use decoupled weight decay")
+    if regularization == "kl" and (config["task"] != "classification" or not resume):
+        raise ValueError("KL regularization requires a classification parent checkpoint")
+    if regularization == "none" and regularization_strength:
+        raise ValueError("regularization strength requires l2 or kl")
+    parent_model = Model.load(resume) if regularization == "kl" else None  # 教师分布固定为本轮父模型。
     model.validate()
     count = config["epochs"] if epochs is None else epochs
     if type(count) is not int or not 1 <= count <= 10000:
@@ -88,9 +104,12 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
     initial_steps, initial_epochs = model.meta["steps"], model.meta["epochs"]
     validation_before = metrics(model, validation)
     started = time.monotonic()
+    # 无证据时沿用父统计量；Harness 可指定混合比例生成自适应候选。
+    blend = 0.0 if normalization_blend is None else normalization_blend
+    normalization_update = model.adapt_normalization(train["x"], train["y"], blend)
     records = []
     for _ in range(count):
-        loss = model.fit(train["x"], train["y"], 1)[0]
+        loss = model.fit(train["x"], train["y"], 1, parent_model=parent_model)[0]
         records.append({"epoch": model.meta["epochs"], "step": model.meta["steps"], "loss": loss,
                         "validation": metrics(model, validation)})
     duration = time.monotonic() - started
@@ -113,9 +132,15 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
                   "initial_epochs": initial_epochs, "final_steps": model.meta["steps"], "final_epochs": model.meta["epochs"],
                   "training_seconds": duration, "learning_rate": model.meta["learning_rate"], "batch_size": model.meta["batch_size"],
                   "validation_before": validation_before, "validation_after": records[-1]["validation"],
-                  "configuration": {"hidden": model.meta["hidden"], "activation": "tanh", "optimizer": "Adam",
+                  "normalization_update": normalization_update,
+                  "configuration": {"hidden": model.meta["hidden"], "activation": "tanh", "optimizer": optimizer,
+                      "weight_decay": weight_decay, "regularization": regularization,
+                      "regularization_strength": regularization_strength,
                       "adam_beta1": .9, "adam_beta2": .999, "adam_epsilon": 1e-8, "gradient_clip_norm": 5.0,
-                      "feature_clip": [-10.0, 10.0], "normalization": "initial_training_mean_std",
+                      "feature_clip": [-10.0, 10.0],
+                      "normalization": ("training_pool_blend" if blend else
+                                        "parent_checkpoint_fixed" if resume else "initial_training_mean_std"),
+                      "normalization_blend": blend,
                       "learning_rate": model.meta["learning_rate"], "batch_size": model.meta["batch_size"],
                       "requested_epochs": count, "classes": model.meta["classes"]},
                   "source_sha256": {name: sha256((ROOT / name).read_bytes()) for name in ("model.py", "data.py", "train.py", "predict.py")},
@@ -140,6 +165,12 @@ def main():
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--optimizer", choices=("AdamW", "Adam"), default="AdamW")
+    parser.add_argument("--weight-decay", type=float)
+    parser.add_argument("--regularization", choices=("none", "l2", "kl"), default="none")
+    parser.add_argument("--regularization-strength", type=float, default=0.0)
+    parser.add_argument("--normalization-blend", type=float,
+                        help="0=固定父统计量，1=采用本次训练池统计量；默认 0")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--stage-id", default="baseline")
     parser.add_argument("--label-provenance", help="Required for B: JSON with status and method; declared approval is not verified here")
@@ -148,7 +179,11 @@ def main():
         parser.error("epochs must be in 1..10000")
     report = train_run(args.profile, args.train, args.validation, args.output, resume=args.resume or args.from_baseline,
         epochs=args.epochs, learning_rate=args.learning_rate, batch_size=args.batch_size, seed=args.seed,
-        stage_id=args.stage_id, label_provenance=args.label_provenance)
+        stage_id=args.stage_id, label_provenance=args.label_provenance,
+        optimizer=args.optimizer, weight_decay=args.weight_decay,
+        regularization=args.regularization,
+        regularization_strength=args.regularization_strength,
+        normalization_blend=args.normalization_blend)
     print(json.dumps(report, ensure_ascii=False, allow_nan=False))
 
 

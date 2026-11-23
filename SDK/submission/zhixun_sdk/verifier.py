@@ -1,4 +1,4 @@
-"""比较父/候选在新数据 gate 上的表现，并记录 SDK 返回的公开测量。"""
+"""比较父/候选在已公开留出 gate 上的表现，并记录 SDK 返回的公开测量。"""
 
 from __future__ import annotations
 
@@ -36,29 +36,31 @@ class GateResult:
 def local_gate(task_id: str, gate_rows: list[dict], parent_outputs: list[dict],
                candidate_outputs: list[dict], classes: list[str], report: dict,
                wall_seconds: int | None) -> dict:
-    """比较父/候选在同一开发 gate 上的表现；gate 不参加训练或模型提示。"""
+    """比较父/候选在同一留出集上的主指标和辅助指标，输出失败原因供下一候选修正。"""
     parent_metrics = metrics(gate_rows, parent_outputs, task_id, classes)
     candidate_metrics = metrics(gate_rows, candidate_outputs, task_id, classes)
     primary_metric = "macro_f1" if task_id == "A" else "rmse"
     if task_id == "A":
         metric_gain = candidate_metrics[primary_metric] - parent_metrics[primary_metric]
         accepted = metric_gain >= MIN_CLASS_GAIN
-        if any(candidate_metrics["class_support"].get(label, 0) < 2 for label in classes):
-            accepted = False
         forgotten = [label for label in classes
-                     if candidate_metrics["class_f1"][label] < parent_metrics["class_f1"][label] - MAX_CLASS_F1_DROP]
-        accepted = accepted and not forgotten
+                     if candidate_metrics["class_support"].get(label, 0) >= 5 and
+                     candidate_metrics["class_f1"][label] < parent_metrics["class_f1"][label] - MAX_CLASS_F1_DROP]
+        accuracy_gain = candidate_metrics["accuracy"] - parent_metrics["accuracy"]  # A 的辅助指标。
+        accepted = accepted and not forgotten and accuracy_gain >= -.02
     else:
         metric_gain = ((parent_metrics[primary_metric] - candidate_metrics[primary_metric]) /
                        max(parent_metrics[primary_metric], 1e-12))
         accepted = metric_gain >= MIN_REGRESSION_GAIN
         forgotten = []
+        accuracy_gain = None
     if wall_seconds is not None and report["training_seconds"] > min(600, wall_seconds):
         accepted = False
     return {"accepted": bool(accepted), "metric": primary_metric,
             "parent": parent_metrics[primary_metric], "candidate": candidate_metrics[primary_metric],
             "gain": metric_gain, "required_gain": MIN_CLASS_GAIN if task_id == "A" else MIN_REGRESSION_GAIN,
-            "forgotten_classes": forgotten,
+            "parent_metrics": parent_metrics, "candidate_metrics": candidate_metrics,
+            "accuracy_gain": accuracy_gain, "forgotten_classes": forgotten,
             "reason": "开发 gate 通过" if accepted else "开发 gate 未通过"}
 
 

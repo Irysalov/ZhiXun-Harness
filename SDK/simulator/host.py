@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 from threading import Thread
+import time
 import urllib.error
 import urllib.request
 
@@ -27,6 +28,25 @@ from zhixun_sdk.industrial import PACKAGE_NAMES, package_root, predict_rows
 SDK_ROOT = Path(__file__).resolve().parents[1]
 PYTRIO_MODEL_ID = "Qwen/Qwen3.8-27B"
 PYTRIO_MODEL_IDS = ("Qwen/Qwen3.5-4B", PYTRIO_MODEL_ID)
+
+
+def simulated_task_prompt(task_id: str, contract: dict) -> str:
+    """用官方 SDK 给出的字段生成本地宿主任务介绍；请求模型时只由宿主附加一次。"""
+    descriptions = {
+        "A": "气体传感器漂移下的六类气体识别；预测一种气体类别。",
+        "B": "轴承健康退化的剩余寿命预测；预测剩余分钟数。",
+        "C": "发动机工况变化下的剩余寿命预测；预测剩余循环数。",
+    }
+    return (
+        f"本地模拟平台任务介绍：{descriptions[task_id]}"
+        f"任务类型为 {contract['task']}，主指标 {contract['metric']}，"
+        f"方向为 {contract['metric_direction']}。"
+        "每轮只提供截至当前的累计公开数据、标签和平台父检查点；"
+        "选手须先输出本轮模型选择，再接收下一轮。"
+        "从 /previous 所声明的 checkpoint.npz 真实续训；/app、/data、/previous、/state、/model 只读。"
+        "训练池、候选检查点和状态副本只写 /workspace。"
+        "隐藏评分数据和标签不提供给选手。运行资源为 4 核 CPU、8 GiB 内存、无 GPU。"
+    )
 
 
 def verify_local_sources(expected_sdk_root: Path | None = None) -> dict[str, str]:
@@ -153,7 +173,8 @@ class SimulatedPlatform:
 
     def __init__(self, task_id: str, train_snapshots: list[list[dict]], validation: list[dict],
                  root: Path, *, model_action: str = "NoTrain", score_rows: list[dict] | None = None,
-                 train_rounds: tuple[int, ...] = (), model_id: str | None = None):
+                 train_rounds: tuple[int, ...] = (), model_id: str | None = None,
+                 resume: bool = False):
         if task_id not in ("A", "B", "C") or model_action not in ("Train", "NoTrain", "InvalidPlan", "Scheduled", "Rule", "PyTRiO"):
             raise ValueError("模拟任务或模型响应模式无效")
         if model_id is not None and model_action != "PyTRiO":
@@ -174,6 +195,9 @@ class SimulatedPlatform:
         self.audit_summaries = []
         self._score_cache = {}
         manifest = source_manifest()
+        if resume and self.root.exists():
+            self._restore_run(manifest)
+            return
         self.root.mkdir(parents=True, exist_ok=False)
         (self.root / "source_manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -188,6 +212,67 @@ class SimulatedPlatform:
         descriptor = {"checkpoint_paths": ["checkpoint.npz"], "code_paths": [],
                       "predict_argv": ["python3", "/app/harness.py", "predict"]}
         self.artifacts[self.parent_id] = (_receipt(self.parent_id, first, descriptor), first)
+
+    def _restore_run(self, current_manifest: dict) -> None:
+        """从已确认轮次恢复模拟平台；失败轮次归档后重新下发。"""
+        original_manifest = json.loads((self.root / "source_manifest.json").read_text(encoding="utf-8"))
+        for path, old_hash in original_manifest["source_sha256"].items():
+            if path.startswith(("submission/", "contest-harness-sdk-1.0.2/")):
+                if current_manifest["source_sha256"].get(path) != old_hash:
+                    raise ValueError(f"续跑期间选手代码或官方 SDK 已变化：{path}")
+        baseline = self.root / "artifacts" / "baseline"
+        original = baseline_fixture_root(self.task_id) / "checkpoint.npz"
+        if _sha((baseline / "checkpoint.npz").read_bytes()) != _sha(original.read_bytes()):
+            raise ValueError("续跑的初始检查点与当前任务不一致")
+        descriptor = {"checkpoint_paths": ["checkpoint.npz"], "code_paths": [],
+                      "predict_argv": ["python3", "/app/harness.py", "predict"]}
+        self.artifacts = {"baseline": (_receipt("baseline", baseline, descriptor), baseline)}
+        self.history = []
+        self.saved_state = None
+        self.parent_id = "baseline"
+        for number, expected_rows in enumerate(self.train_snapshots, 1):
+            round_dir = self.root / f"round-{number:02d}"
+            if not round_dir.exists():
+                break
+            summary_path = round_dir / "logs" / "summary.json"
+            summary = (json.loads(summary_path.read_text(encoding="utf-8"))
+                       if summary_path.is_file() else {})
+            if summary.get("platform_status") != "confirmed":
+                archive = self.root / f"round-{number:02d}-failed-01"
+                suffix = 1
+                while archive.exists():
+                    suffix += 1
+                    archive = self.root / f"round-{number:02d}-failed-{suffix:02d}"
+                round_dir.rename(archive)
+                break
+            saved_rows = [json.loads(line) for line in
+                          (round_dir / "data" / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+            if saved_rows != [{key: row[key] for key in ("id", "inputs", "answer")}
+                              for row in expected_rows]:
+                raise ValueError(f"续跑第 {number} 轮累计数据与原实验不一致")
+            if (summary["parent_artifact_id"] != self.parent_id or
+                    summary["data"]["public_validation"] != len(self.validation)):
+                raise ValueError(f"续跑第 {number} 轮父模型或 validation 不一致")
+            for candidate in sorted(round_dir.glob("candidate-*")):
+                receipt = _receipt(candidate.name, candidate, descriptor)
+                self.artifacts[candidate.name] = (receipt, candidate)
+            selected_id = summary["decision"]["selected_artifact_id"]
+            if selected_id not in self.artifacts:
+                raise ValueError(f"续跑第 {number} 轮选中产物不存在")
+            self.parent_id = selected_id
+            score = summary.get("independent_score")
+            if score is not None:
+                self.score_history.append({"round": number, "selected_artifact_id": selected_id,
+                                           "before": score["before"], "after": score["after"]})
+            self.history.append({"id": f"round-{number:02d}", "round_index": number,
+                                 "selected_artifact_id": selected_id,
+                                 "model_call_ids": summary["model_call_ids"]})
+            self.saved_state = round_dir / "saved_state"
+            self.audit_summaries.append(summary)
+        if self.history and current_manifest["source_fingerprint"] != original_manifest["source_fingerprint"]:
+            index = len(list(self.root.glob("resume-source-manifest-*.json"))) + 1
+            (self.root / f"resume-source-manifest-{index:02d}.json").write_text(
+                json.dumps(current_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def _measure(self, artifact_id: str, directory: Path, rows: list[dict] | None = None) -> dict:
         """使用选手的工业模型预测代码与 SDK 输出形状检查来测量指定数据。"""
@@ -238,11 +323,18 @@ class SimulatedPlatform:
             base_url + "/api/openai/v1/chat/completions",
             data=json.dumps(request_body, ensure_ascii=False, allow_nan=False).encode("utf-8"),
             headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=90) as response:
-                payload = json.load(response)
-        except urllib.error.HTTPError as error:
-            raise RuntimeError(f"PyTRiO 请求失败：HTTP {error.code}") from None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    payload = json.load(response)
+                break
+            except urllib.error.HTTPError as error:
+                if error.code not in (429, 502, 503, 504) or attempt == 2:
+                    raise RuntimeError(f"PyTRiO 请求失败：HTTP {error.code}") from None
+            except (TimeoutError, ConnectionError, urllib.error.URLError) as error:
+                if attempt == 2:
+                    raise RuntimeError(f"PyTRiO 请求连续三次失败：{type(error).__name__}") from None
+            time.sleep(attempt + 1)
         provider_call_id = payload.get("id") if isinstance(payload, dict) else None
         if not isinstance(provider_call_id, str) or not provider_call_id or not payload.get("choices"):
             raise ValueError("PyTRiO 未返回可核对的调用 ID 或回复")
@@ -262,25 +354,32 @@ class SimulatedPlatform:
         elif self.model_action == "InvalidPlan":
             content = "不是有效的方案 JSON"
         else:
-            context = json.loads(user)
-            if "base_training" not in context:
-                content = json.dumps({"action": "NoTrain", "reason": "模拟模型修复了证据不足时的方案"},
+            try:
+                context = json.loads(user)
+            except json.JSONDecodeError:
+                context = {}  # 模拟模型把校验反馈当作纠错请求，返回可执行的停止决定。
+            if "diagnostic_request" in context:
+                facts = context["diagnostic_request"]
+                codes = list(facts["hypothesis_options"])[:1]
+                content = json.dumps({"hypothesis_codes": codes, "next_adjustments": []},
+                                     ensure_ascii=False)
+            elif "base_training" not in context:
+                content = json.dumps({"action": "NoTrain", "reason": "模拟模型按校验反馈停止尝试"},
                                      ensure_ascii=False)
             else:
                 config = context["base_training"]
                 if self.model_action == "Scheduled":
                     action = "Train" if context["round"] in self.train_rounds else "NoTrain"
                 elif self.model_action == "Rule":
-                    action = "Train" if context["rule_hint"].startswith("Train：") else "NoTrain"
+                    action = ("Train" if context["evidence"]["supervised"]["level"] == "drift"
+                              else "NoTrain")
                 else:
                     action = self.model_action
-                if context["evidence"]["supervised"]["level"] == "insufficient":
-                    action = "NoTrain"
                 content = json.dumps({"action": action,
                                       "reason": "模拟模型根据本轮可见证据形成的训练决定",
                                       "epochs": 1, "learning_rate": config["learning_rate"],
                                       "batch_size": config["batch_size"],
-                                      "pool_mode": "all-untrained", "history_mode": "full"}, ensure_ascii=False)
+                                      "pool_mode": "all-untrained"}, ensure_ascii=False)
         return {"type": "model_response", "id": frame["id"],
                 "call_id": f"mock-{len(self.history) + 1}-{frame['id']}",
                 "response": {"choices": [{"message": {"role": "assistant", "content": content}}]}}
@@ -363,6 +462,8 @@ class SimulatedPlatform:
                     "task": "classification" if self.task_id == "A" else "regression",
                     "metric": "macro_f1" if self.task_id == "A" else "rmse",
                     "metric_direction": "higher" if self.task_id == "A" else "lower",
+                    "target_unit": "minutes" if self.task_id == "B" else
+                                   "cycles" if self.task_id == "C" else "class",
                     "public_projection": {"train_path": str(train_path),
                                           "validation_path": str(validation_path),
                                           "row_fields": ["id", "inputs", "answer"],
@@ -370,7 +471,7 @@ class SimulatedPlatform:
         start = {"type": "start", "protocol": "contest.harness.workspace.v2",
                  "run_id": "local-simulation", "dataset_key": self.task_id, "round_index": index,
                  "stage_id": "local-pytrio" if self.model_action == "PyTRiO" else "offline-simulation",
-                 "prompt": "只使用当前公开数据与父模型改进工业模型。",
+                 "prompt": simulated_task_prompt(self.task_id, contract),
                  "prompt_version": "industrial-workspace-flexible-v3", "task_contract": contract,
                  "model_name": self.model_name, "max_output_tokens": 1024,
                  "parent_checkpoint_sha256": parent_sha, "parent_artifact": parent_receipt,

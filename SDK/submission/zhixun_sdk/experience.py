@@ -1,30 +1,185 @@
-"""整理可回流给下一轮的实验经验，过滤门控审计信息。"""
+"""保存每轮事实，并让模型根据可审阅结果生成下轮可用的诊断。"""
 
 from __future__ import annotations
+
+import json
+import os
 
 
 def make_event(rnd, parent_sha: str, round_evidence: dict | None,
                plan: dict | None, decision: str, reason: str,
-               selection_gain: float | None = None) -> dict:
-    """记录本轮事实；下一轮模型只接收 model_experience() 筛出的字段。"""
+               evaluation_gain: float | None = None,
+               trial_results: list[dict] | None = None) -> dict:
+    """把本轮可见监测、方案和实际候选结果合成一条事实记录。"""
+    trials = trial_results or []  # 每项只含方案、训练池数量和公开 gate 的汇总指标。
     return {"round": rnd.round_index, "parent_sha256": parent_sha,
             "new_rows": round_evidence["new_rows"] if round_evidence else None,
             "supervised_level": round_evidence["supervised"]["level"] if round_evidence else None,
             "ks_alarm": round_evidence["input_ks"]["is_drift"] if round_evidence else None,
             "plan": plan, "decision": decision, "reason": reason,
-            "selection_gain": selection_gain}
+            "evaluation_gain": evaluation_gain,
+            "trial_results": trials}
 
 
 def model_experience(events: list[dict]) -> list[dict]:
-    """只向训练师提供方案、监测信号和 selection 收益，兼容旧状态事件。"""
-    allowed_fields = ("round", "new_rows", "supervised_level", "ks_alarm", "plan", "selection_gain")
-    return [{key: event[key] for key in allowed_fields if key in event}
-            for event in events[-3:]]
+    """只向下一轮提供最近三条紧凑摘要；完整 gate 明细仍保留在审计区。"""
+    allowed_fields = ("round", "new_rows", "supervised_level", "ks_alarm", "plan",
+                      "decision", "evaluation_gain", "selection_gain", "analysis")
+    summaries = []
+    for event in events[-3:]:
+        summary = {key: event[key] for key in allowed_fields if key in event}
+        summary["trial_results"] = []
+        for trial in event.get("trial_results", []):
+            local = trial.get("evaluation") or {}
+            summary["trial_results"].append({
+                "attempt": trial.get("attempt"), "plan": trial.get("plan"),
+                "accepted": trial.get("accepted"), "status": trial.get("status"),
+                "error_type": trial.get("error_type"), "pool": trial.get("pool"),
+                "gate_summary": {key: local.get(key) for key in
+                                 ("metric", "parent", "candidate", "gain", "accuracy_gain",
+                                  "forgotten_classes", "reason")}})
+        summaries.append(summary)
+    return summaries
 
 
-def selection_gain(task_id: str, training_report: dict) -> float:
-    """从训练器的 selection 指标计算方向统一的收益，正数代表改善。"""
+def evaluation_gain(task_id: str, training_report: dict) -> float:
+    """计算候选在本轮共用评估集上的主指标收益；正数表示改善。"""
     metric = "macro_f1" if task_id == "A" else "rmse"
     before = training_report["validation_before"][metric]
     after = training_report["validation_after"][metric]
     return after - before if task_id == "A" else before - after
+
+
+def _diagnostic_facts(event: dict, round_evidence: dict | None) -> tuple[list[str], dict]:
+    """从真实指标生成不可由模型改写的观察，以及可选择的待验证问题线索。"""
+    observations = [f"第 {event['round']} 轮尝试 {len(event['trial_results'])} 个候选，最终决定 {event['decision']}。"]
+    options = {}  # 代码到证据、解释的映射；模型只能选择这些有出处的线索。
+    if event["supervised_level"] == "no_reference":
+        options["no_comparable_history"] = {"hypothesis": "缺少同父模型可比历史，训练时机仍需后续轮验证",
+                                             "evidence": "supervised_level=no_reference"}
+    trials = [item for item in event["trial_results"] if isinstance(item.get("evaluation"), dict)]
+    if trials:
+        last = trials[-1]
+        evaluation = last["evaluation"]
+        metric = evaluation["metric"]
+        parent = evaluation["parent"]
+        candidate = evaluation["candidate"]
+        observations.append(f"第 {last['attempt']} 次候选的 gate {metric}：父模型 {parent:.4f}，候选 {candidate:.4f}；{'通过' if last['accepted'] else '未通过'}。")
+        if evaluation["gain"] > 0:
+            options["candidate_improved"] = {"hypothesis": "本次参数组合对当前 gate 有收益，可在下一批继续检查",
+                                             "evidence": f"gate.{metric}: {parent:.4f} -> {candidate:.4f}"}
+        else:
+            options["candidate_not_improved"] = {"hypothesis": "本次参数组合未改善当前 gate，应试其他配置或训练池",
+                                                 "evidence": f"gate.{metric}: {parent:.4f} -> {candidate:.4f}"}
+        parent_metrics = evaluation.get("parent_metrics") or {}
+        candidate_metrics = evaluation.get("candidate_metrics") or {}
+        if metric == "macro_f1":
+            if "accuracy" in parent_metrics and "accuracy" in candidate_metrics:
+                observations.append(f"gate Accuracy：父模型 {parent_metrics['accuracy']:.4f}，候选 {candidate_metrics['accuracy']:.4f}。")
+            for label, score in candidate_metrics.get("class_f1", {}).items():
+                if candidate_metrics.get("class_support", {}).get(label, 0) == 0:
+                    observations.append(f"gate 没有 {label} 样本，无法判断该类是否改善；候选该类 F1={score:.4f}。")
+                    options["missing_gate_class"] = {"hypothesis": "gate 类别覆盖不足，单轮门控无法判断所有气体的变化",
+                                                     "evidence": f"gate.class_support.{label}=0"}
+        else:
+            if "mae" in parent_metrics and "mae" in candidate_metrics:
+                observations.append(f"gate MAE：父模型 {parent_metrics['mae']:.4f}，候选 {candidate_metrics['mae']:.4f}。")
+    tools = (round_evidence or {}).get("analysis_tools") or {}
+    confusion = tools.get("confusion_matrix") or {}
+    if confusion.get("status") == "tested" and confusion.get("largest_confusions"):
+        error = confusion["largest_confusions"][0]
+        options["class_confusion"] = {"hypothesis": "当前监测行存在明显的类别混淆，可针对该类比较后续方案",
+                                      "evidence": f"monitor.{error['actual']}->{error['predicted']}={error['rows']}"}
+    distribution = tools.get("class_distribution") or {}
+    divergence = distribution.get("js_divergence_bits")
+    if divergence is not None and divergence >= .05:
+        options["class_mix_shift"] = {"hypothesis": "当前监测行的类别比例与可见历史不同，可能影响总指标",
+                                      "evidence": f"monitor.js_divergence_bits={divergence:.4f}"}
+    errors = tools.get("prediction_errors") or {}
+    if errors.get("status") == "tested" and abs(errors["signed_bias"]) > errors["absolute_error_median"]:
+        options["systematic_bias"] = {"hypothesis": "当前寿命预测存在明显方向性偏差，可测试更合适的续训配置",
+                                      "evidence": f"monitor.signed_bias={errors['signed_bias']:.4f}"}
+    normalization = tools.get("normalization_diagnostics") or {}
+    if normalization.get("status") == "tested":
+        clipped = normalization["row_any_clip_fraction"]
+        observations.append(f"父模型归一化后，当前监测行有 {clipped:.1%} 至少一个特征被裁剪。")
+        if clipped >= .05:
+            options["normalization_clipping"] = {
+                "hypothesis": "当前输入频繁触及父模型的裁剪边界，可试验从训练池更新归一化统计量",
+                "evidence": f"monitor.row_any_clip_fraction={clipped:.4f}"}
+    return observations, options
+
+
+def _adjustment_is_feasible(item: dict, plan: dict | None) -> bool:
+    """过滤已在边界上、无法按建议方向继续变化的参数。"""
+    if not plan:
+        return True
+    field, direction = item["field"], item["direction"]
+    value = plan.get(field)
+    if direction == "increase" and field == "new_data_fraction" and value == 1:
+        return False
+    if field == "normalization_blend" and (
+            (direction == "increase" and value == 1) or
+            (direction == "decrease" and value == 0)):
+        return False
+    if direction == "increase" and field == "old_new_ratio" and value is None:
+        return False  # None 已表示回放完整合法旧池。
+    if direction == "decrease" and field in ("new_data_fraction", "learning_rate") and value == 0:
+        return False
+    return True
+
+
+def summarize_round(rnd, event: dict, round_evidence: dict | None = None) -> tuple[dict, dict]:
+    """让模型从可核对的线索中选择诊断方向；事实陈述始终由程序生成。"""
+    observations, options = _diagnostic_facts(event, round_evidence)
+    facts = {"round": event["round"], "observations": observations, "hypothesis_options": options,
+             "adjustable_fields": ["epochs", "learning_rate", "batch_size", "pool_mode",
+                                   "new_data_fraction", "old_new_ratio", "optimizer",
+                                   "weight_decay", "regularization", "normalization_blend",
+                                   "next_train_fraction"]}
+    system_text = (
+        "你要从给出的 hypothesis_options 中选择最多三项待验证原因，并提出最多三项下一轮可测试的参数调整。"
+        "只返回 JSON：hypothesis_codes 是选中的代码数组；next_adjustments 是对象数组，"
+        "每个对象只有 field、direction、basis_code，field 必须在 adjustable_fields 中，"
+        "basis_code 必须是选中的线索代码；direction 为 increase/decrease/switch/keep。"
+        "不能要求平台改变下一批数据，不要声称未出现在 observations 中的逐类性能已改善。")
+    user_text = json.dumps({"diagnostic_request": facts}, ensure_ascii=False, allow_nan=False)
+    fallback = {"observations": observations, "likely_causes": [], "next_adjustments": [],
+                "uncertainty": "这些是本轮观测；原因仍需用后续候选或新批次检验。"}
+    try:
+        receipt = rnd.model([{"role": "system", "content": system_text},
+                             {"role": "user", "content": user_text}],
+                            max_tokens=min(512, rnd.max_output_tokens), temperature=0,
+                            enable_thinking=False)
+        reply_text = receipt.text.strip()
+        if reply_text.startswith("```") and reply_text.endswith("```"):
+            reply_text = reply_text[reply_text.find("\n") + 1:-3].strip()
+        response = json.loads(reply_text)
+        codes = response.get("hypothesis_codes") if isinstance(response, dict) else None
+        adjustments = response.get("next_adjustments") if isinstance(response, dict) else None
+        if (not isinstance(codes, list) or len(codes) > 3 or
+                any(not isinstance(code, str) or code not in options for code in codes) or
+                not isinstance(adjustments, list) or len(adjustments) > 3):
+            raise ValueError("经验总结字段不完整")
+        selected_codes = set(codes)
+        checked_adjustments = []
+        for item in adjustments:
+            if (not isinstance(item, dict) or set(item) != {"field", "direction", "basis_code"} or
+                    item["field"] not in facts["adjustable_fields"] or
+                    item["direction"] not in ("increase", "decrease", "switch", "keep") or
+                    item["basis_code"] not in selected_codes):
+                raise ValueError("经验建议必须指向已选择的证据和可控参数")
+            if _adjustment_is_feasible(item, event.get("plan")):
+                checked_adjustments.append(item)
+        summary = {"observations": observations,
+                   "likely_causes": [{"code": code, **options[code]} for code in codes],
+                   "next_adjustments": checked_adjustments,
+                   "uncertainty": fallback["uncertainty"]}
+        key = os.environ.get("PYTRIO_API_KEY")
+        raw_text = receipt.text.replace(key, "[已隐藏密钥]") if key else receipt.text
+        return summary, {"call_id": receipt.call_id, "raw_text": raw_text,
+                         "validation": "accepted", "system_prompt": system_text,
+                         "user_prompt": user_text}
+    except Exception as error:
+        return {**fallback, "uncertainty": f"模型诊断未完成：{type(error).__name__}；保留已核对的指标事实。"}, {
+                    "validation": "failed", "error_type": type(error).__name__}

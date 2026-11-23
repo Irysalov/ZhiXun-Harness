@@ -27,23 +27,30 @@ def _redact(value):
     return value
 
 
-def _training_files(work_dir: Path) -> tuple[dict | None, list[dict]]:
-    """读取原训练器已写出的训练摘要和逐 epoch 历史。"""
-    candidate_dir = work_dir / "candidate"
-    report_path = candidate_dir / "training.json"
-    history_path = candidate_dir / "history.jsonl"
-    report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else None
-    history = ([json.loads(line) for line in history_path.read_text(encoding="utf-8").splitlines()
-                if line.strip()] if history_path.is_file() else [])
-    return report, history
+def _training_files(work_dir: Path) -> list[dict]:
+    """逐候选读取原训练器报告和每个 epoch 的指标，保留失败前已完成的尝试。"""
+    trials = []
+    for candidate_dir in sorted(work_dir.glob("trial-*/candidate")):
+        report_path = candidate_dir / "training.json"
+        history_path = candidate_dir / "history.jsonl"
+        if not report_path.is_file():
+            continue
+        trials.append({"trial": candidate_dir.parent.name,
+                       "report": json.loads(report_path.read_text(encoding="utf-8")),
+                       "epochs": [json.loads(line) for line in history_path.read_text(encoding="utf-8").splitlines()
+                                  if line.strip()] if history_path.is_file() else []})
+    return trials
 
 
 def build_round_record(rnd, work_dir: Path, decision, round_evidence: dict | None) -> dict:
     """汇总本轮可公开的证据、真实训练报告和最终决定，不复制样本或模型原文。"""
-    report, history = _training_files(work_dir)
+    training_trials = _training_files(work_dir)
+    latest_training = training_trials[-1] if training_trials else {"report": None, "epochs": []}
     evidence = round_evidence or {}  # 只保留概括性证据，不把输入样本送到公开实验平台。
     plan_trace = decision.plan_trace or {}  # 原始模型回复仍由现有审计状态保管。
     gate = decision.gate_record or {}
+    plan_requests = plan_trace.get("plan_requests", [])
+    first_request = plan_requests[0] if plan_requests else {}
     record = {
         "format": "zhixun-swanlab-round-v1",
         "run_id": rnd.frame.get("run_id"), "task": rnd.dataset_key,
@@ -53,19 +60,22 @@ def build_round_record(rnd, work_dir: Path, decision, round_evidence: dict | Non
         "selected_artifact_id": decision.selected_artifact_id,
         "selected_checkpoint_sha256": decision.selected_checkpoint_sha,
         "model_call_ids": list(rnd.call_ids),
-        "strategy_version": plan_trace.get("strategy_version"),
-        "prompt_sha256": plan_trace.get("prompt_sha256"),
-        "context_sha256": plan_trace.get("context_sha256"),
+        "strategy_version": first_request.get("strategy_version"),
+        "prompt_sha256": first_request.get("prompt_sha256"),
+        "context_sha256": first_request.get("context_sha256"),
         "plan_attempts": [{key: attempt.get(key) for key in
                            ("purpose", "call_id", "validation", "error")}
-                          for attempt in plan_trace.get("attempts", [])],
+                          for request in plan_requests for attempt in request.get("attempts", [])],
         "plan": decision.plan,
         "monitoring": {key: evidence.get(key) for key in
                        ("new_rows", "supervised_rows", "reference_rows", "current_metric",
-                        "reference_metric", "supervised", "input_ks", "data_roles")},
-        "training": {"report": report, "epochs": history},
-        "gate": {key: gate.get(key) for key in
-                 ("local_gate", "platform_gate", "group_gate", "pool")},
+                        "reference_metric", "supervised", "input_ks", "analysis_tools", "data_roles")},
+        "training": latest_training,
+        "training_trials": training_trials,
+        "trials": decision.event.get("trial_results", []),
+        "gate": {"trials": gate.get("trials", []),
+                 "selected_artifact_id": gate.get("selected_artifact_id")},
+        "experience_analysis": decision.event.get("analysis"),
         "decision": {"result": "Promote" if decision.training_sample_ids is not None else "Keep",
                      "reason": decision.reason},
     }
@@ -132,32 +142,36 @@ def write_swanlab(record_path: Path, result_path: Path) -> None:
               "model_call_ids": record["model_call_ids"],
               "training": {key: report.get(key) for key in report_fields},
               "train_sha256": report.get("train_sha256"),
-              "selection_sha256": report.get("validation_sha256"),
+              "gate_sha256": report.get("validation_sha256"),
               "checkpoint_sha256": report.get("checkpoint_sha256")}
     swanlab.init(project=project, mode="offline", logdir=str(logdir),
                  group=str(record["run_id"] or "local"),
                  experiment_name=f"{record['task']}-round-{record['round']:02d}",
                  config=config)
     try:
-        for index, epoch in enumerate(record["training"]["epochs"]):
-            metrics = _numeric_metrics("selection", epoch.get("validation"))
-            if (loss := _number(epoch.get("loss"))) is not None:
-                metrics["train/loss"] = loss
-            if metrics:
-                swanlab.log(metrics, step=index)
-        local_gate = record["gate"].get("local_gate") or {}
+        logged_steps = 0  # 多候选逐次记录，step 不在每次尝试后重置。
+        for trial in record["training_trials"]:
+            for epoch in trial["epochs"]:
+                metrics = _numeric_metrics(f"{trial['trial']}/gate", epoch.get("validation"))
+                if (loss := _number(epoch.get("loss"))) is not None:
+                    metrics[f"{trial['trial']}/train_loss"] = loss
+                if metrics:
+                    swanlab.log(metrics, step=logged_steps)
+                logged_steps += 1
+        gate_trials = record["gate"].get("trials", [])
+        local_gate = gate_trials[-1].get("evaluation", {}) if gate_trials else {}
         final_metrics = {
             "round/trained": float(bool(report)),
             "round/promoted": float(record["decision"]["result"] == "Promote"),
-            **_numeric_metrics("selection/before", report.get("validation_before")),
-            **_numeric_metrics("selection/after", report.get("validation_after")),
+            **_numeric_metrics("gate/before", report.get("validation_before")),
+            **_numeric_metrics("gate/after", report.get("validation_after")),
             **_numeric_metrics("gate", local_gate),
         }
         if (seconds := _number(report.get("training_seconds"))) is not None:
             final_metrics["train/seconds"] = seconds
         if (new_rows := _number(record["monitoring"].get("new_rows"))) is not None:
             final_metrics["round/new_rows"] = new_rows
-        swanlab.log(final_metrics, step=len(record["training"]["epochs"]))
+        swanlab.log(final_metrics, step=logged_steps)
     finally:
         swanlab.finish()
     run_dirs = sorted(logdir.glob("run-*"))
