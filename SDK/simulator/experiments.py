@@ -15,7 +15,7 @@ import time
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SDK_ROOT))
-sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.2"))
+sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.5"))
 sys.path.insert(0, str(SDK_ROOT / "submission"))
 
 from simulator.host import SimulatedPlatform, baseline_fixture_root, verify_local_sources  # noqa: E402

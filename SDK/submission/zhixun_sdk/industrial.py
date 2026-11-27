@@ -85,18 +85,8 @@ def verify_parent_code(rnd, task_id: str) -> Path:
 @lru_cache(maxsize=8)
 def load_model(task_id: str, checkpoint: str):
     """只读加载检查点并检查 profile；缓存供 SDK 单样本预测循环复用。"""
-    if task_id == "C":
-        with np.load(checkpoint, allow_pickle=False) as source:
-            is_lstm = "lstm_metadata" in source.files
-        if is_lstm:
-            from .c_lstm import LSTMModel
-            model = LSTMModel.load(Path(checkpoint))
-        else:
-            model_module, _ = original_modules(task_id)
-            model = model_module.Model.load(checkpoint)
-    else:
-        model_module, _ = original_modules(task_id)
-        model = model_module.Model.load(checkpoint)
+    model_module, _ = original_modules(task_id)
+    model = model_module.Model.load(checkpoint)
     if model.meta.get("profile") != task_id:
         raise ValueError("预测检查点与数据集代号不符")
     return model

@@ -189,65 +189,10 @@ def candidate_fingerprint(task_id: str, parent_sha: str, pool_rows: list[dict], 
         model_settings["input_preprocessing"] = os.environ.get("ZHIXUN_C_INPUT_PREPROCESSING", "none")
         model_settings["fpt_label_mode"] = os.environ.get("ZHIXUN_C_FPT_LABEL_MODE", "none")
         model_settings["continuity_policy"] = os.environ.get("ZHIXUN_C_CONTINUITY_POLICY", "strict")
-        model_settings["architecture"] = os.environ.get("ZHIXUN_C_ARCHITECTURE", "baseline")
     return digest({"task": task_id, "parent_checkpoint": parent_sha,
                    "ordered_training_pool": digest(pool_rows),
                    "training_parameters": {key: plan[key] for key in TRAINING_PARAMETERS},
                    "model_settings": model_settings})
-
-
-def _train_lstm_from_parent(parent_checkpoint: Path, train_path: Path,
-                            gate_path: Path, work_dir: Path, plan: dict,
-                            round_index: int, trial_index: int,
-                            remaining_seconds: int | None) -> tuple[Path, dict]:
-    """以独立进程训练 C LSTM，并核对父血缘、数据摘要与真实步数。"""
-    candidate_dir = work_dir / "candidate"
-    if candidate_dir.exists():
-        raise FileExistsError("候选目录已存在，不覆盖旧实验")
-    trainer_env = os.environ.copy()
-    trainer_env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8",
-                       OMP_NUM_THREADS="4", MKL_NUM_THREADS="4")
-    submission_root = package_root("C").parents[1]
-    trainer_env["PYTHONPATH"] = str(submission_root) + os.pathsep + trainer_env.get("PYTHONPATH", "")
-    stage_id = f"sdk-round-{round_index:02d}-trial-{trial_index:02d}"
-    command = [sys.executable, "-B", "-m", "zhixun_sdk.c_lstm",
-               "--parent", str(parent_checkpoint), "--train", str(train_path),
-               "--gate", str(gate_path), "--output", str(candidate_dir),
-               "--plan", json.dumps(plan, ensure_ascii=False), "--stage-id", stage_id]
-    timeout = int(os.environ.get("ZHIXUN_TRAIN_TIMEOUT", "600"))
-    if remaining_seconds is not None:
-        timeout = max(1, min(timeout, remaining_seconds - 20))
-    process = subprocess.run(command, cwd=submission_root, env=trainer_env,
-                             text=True, encoding="utf-8", errors="replace",
-                             capture_output=True, timeout=timeout, check=False)
-    if process.returncode:
-        (work_dir / "trainer_failure.txt").write_text(
-            f"exit_code={process.returncode}\n{process.stderr}\n{process.stdout}", encoding="utf-8")
-        raise RuntimeError(f"C LSTM 训练失败：{(process.stderr or process.stdout)[-1500:]}")
-    checkpoint = candidate_dir / "checkpoint.npz"
-    report = json.loads((candidate_dir / "training.json").read_text(encoding="utf-8"))
-    parent = load_model("C", str(parent_checkpoint))
-    from .c_lstm import LSTMModel
-    candidate = LSTMModel.load(checkpoint)
-    expected_source = "sha256:" + hashlib.sha256((submission_root / "zhixun_sdk" /
-                                                  "c_lstm.py").read_bytes()).hexdigest()
-    if (report.get("parent_checkpoint_sha256") != "sha256:" + hashlib.sha256(parent_checkpoint.read_bytes()).hexdigest() or
-            report.get("checkpoint_sha256") != "sha256:" + hashlib.sha256(checkpoint.read_bytes()).hexdigest() or
-            report.get("train_sha256") != "sha256:" + hashlib.sha256(train_path.read_bytes()).hexdigest() or
-            report.get("validation_sha256") != "sha256:" + hashlib.sha256(gate_path.read_bytes()).hexdigest() or
-            report.get("source_sha256", {}).get("c_lstm.py") != expected_source or
-            report.get("initial_steps") != parent.meta["steps"] or
-            report.get("final_steps", 0) <= parent.meta["steps"] or
-            report.get("initial_epochs") != parent.meta["epochs"] or
-            report.get("final_epochs") != parent.meta["epochs"] + plan["epochs"] or
-            candidate.meta["steps"] != report.get("final_steps") or
-            candidate.meta["epochs"] != report.get("final_epochs") or
-            report.get("configuration", {}).get("architecture") != "two-layer-bidirectional-lstm" or
-            not math.isfinite(report.get("training_seconds", float("nan")))):
-        raise ValueError("C LSTM 候选报告与父检查点或实际训练结果不符")
-    if checkpoint.stat().st_size > 64 * 1024 * 1024:
-        raise ValueError("C LSTM 检查点超过 SDK 产物限制")
-    return candidate_dir, report
 
 
 def train_from_parent(task_id: str, parent_checkpoint: Path, train_path: Path,
@@ -255,14 +200,6 @@ def train_from_parent(task_id: str, parent_checkpoint: Path, train_path: Path,
                       round_index: int, trial_index: int = 1,
                       remaining_seconds: int | None = None) -> tuple[Path, dict]:
     """以 SDK 父检查点为来源启动训练；核对续训或显式权重重置的真实报告。"""
-    if task_id == "C" and os.environ.get("ZHIXUN_C_ARCHITECTURE") == "lstm":
-        if (os.environ.get("ZHIXUN_C_CNN_MODE") or
-                os.environ.get("ZHIXUN_C_INPUT_PREPROCESSING", "none") != "none" or
-                os.environ.get("ZHIXUN_C_FPT_LABEL_MODE", "none") != "none"):
-            raise ValueError("C LSTM 实验不能叠加 CNN、传感器筛选或 FPT 模式")
-        return _train_lstm_from_parent(parent_checkpoint, train_path, selection_path,
-                                       work_dir, plan, round_index, trial_index,
-                                       remaining_seconds)
     baseline_root = package_root(task_id)
     candidate_dir = work_dir / "candidate"
     if candidate_dir.exists():

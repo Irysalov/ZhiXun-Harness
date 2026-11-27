@@ -72,7 +72,7 @@ def finish_round(rnd, selected_artifact_id: str, plan: dict | None,
                      if plan else {"action": "NoTrain", "version": PLAN_VERSION})
     rnd.finish(selected_artifact_id=selected_artifact_id,
                hypothesis="依据本轮可见数据判断是否续训工业模型",
-               change_summary="从平台父检查点续训候选并比较，或保留父模型",
+               change_summary="按本轮方案决定是否训练；候选的初始化方式和门控结果见实验记录",
                reason=reason[:1500], configuration=configuration, seed=42,
                history_ids=[item["id"] for item in history[-3:]],
                model_call_ids=list(rnd.call_ids))

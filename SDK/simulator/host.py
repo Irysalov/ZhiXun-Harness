@@ -46,7 +46,7 @@ def simulated_task_prompt(task_id: str, contract: dict) -> str:
         "选手须先输出本轮模型选择，再接收下一轮。"
         "从 /previous 所声明的 checkpoint.npz 真实续训；/app、/data、/previous、/state、/model 只读。"
         "训练池、候选检查点和状态副本只写 /workspace。"
-        "隐藏评分数据和标签不提供给选手。运行资源为 4 核 CPU、8 GiB 内存、无 GPU。"
+        "隐藏评分数据和标签不提供给选手。正式评测限 2 核 CPU、4 GiB 内存、无 GPU。"
     )
 
 
@@ -70,7 +70,7 @@ def verify_local_sources(expected_sdk_root: Path | None = None) -> dict[str, str
         "simulator.host": actual_root / "simulator" / "host.py",
         "contest_submission": actual_root / "submission" / "contest_submission.py",
         "zhixun_sdk.industrial": actual_root / "submission" / "zhixun_sdk" / "industrial.py",
-        "contest_harness.round": actual_root / "contest-harness-sdk-1.0.2" / "contest_harness" / "round.py",
+        "contest_harness.round": actual_root / "contest-harness-sdk-1.0.5" / "contest_harness" / "round.py",
     }
     for name, actual_path in module_paths.items():
         if actual_path != expected_paths[name]:
@@ -86,7 +86,7 @@ def source_manifest() -> dict:
     source_files += sorted((SDK_ROOT / "submission" / "zhixun_sdk").rglob("*.py"))
     source_files += sorted((SDK_ROOT / "submission" / "industrial_models").rglob("*.py"))
     source_files += sorted((SDK_ROOT / "submission" / "industrial_models").rglob("*.json"))
-    source_files += sorted((SDK_ROOT / "contest-harness-sdk-1.0.2" / "contest_harness").rglob("*.py"))
+    source_files += sorted((SDK_ROOT / "contest-harness-sdk-1.0.5" / "contest_harness").rglob("*.py"))
     hashes = {str(path.relative_to(SDK_ROOT)).replace("\\", "/"):
               hashlib.sha256(path.read_bytes()).hexdigest() for path in source_files}
     fingerprint = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode("utf-8")).hexdigest()
@@ -169,6 +169,58 @@ def _score(task_id: str, rows: list[dict], outputs: list[dict], classes: list[st
     return {"rmse": math.sqrt(sum(value * value for value in errors) / len(errors))}
 
 
+class _ChunkedUpload:
+    """接收 SDK 1.0.5 的分块文件，并在交给候选或状态处理前核对清单。"""
+
+    def __init__(self, kind: str, files: list[dict], directory: Path):
+        """固定本次上传的文件名、大小和摘要，创建独立暂存目录。"""
+        allowed = ({"checkpoint.npz", "training.json", "history.jsonl"} if kind == "candidate"
+                   else {"zhixun_state.json"} if kind == "state" else set())
+        if not allowed or not isinstance(files, list) or not 1 <= len(files) <= 64:
+            raise ValueError("上传类型或文件数量非法")
+        self.manifest = {}  # 文件名到 SDK 声明的大小与 SHA；仅允许当前任务使用的文件。
+        for item in files:
+            if (not isinstance(item, dict) or item.get("path") not in allowed or
+                    type(item.get("size_bytes")) is not int or item["size_bytes"] < 0 or
+                    not isinstance(item.get("sha256"), str) or item["path"] in self.manifest):
+                raise ValueError("上传清单含非法文件")
+            self.manifest[item["path"]] = item
+        if sum(item["size_bytes"] for item in files) > 512 * 1024 * 1024:
+            raise ValueError("单次上传超过 SDK 1.0.5 的文件预算")
+        self.kind = kind
+        self.directory = directory
+        self.directory.mkdir(parents=True)
+        self.complete = False  # 只有逐文件大小与摘要全部匹配后才能用于候选或状态请求。
+
+    def append(self, name: str, offset: int, encoded: str) -> int:
+        """按声明路径和偏移追加一个块，返回当前已接收的字节数。"""
+        if self.complete or name not in self.manifest or type(offset) is not int:
+            raise ValueError("上传块引用了未知或已完成的文件")
+        path = self.directory / name
+        current_size = path.stat().st_size if path.exists() else 0
+        raw = base64.b64decode(encoded, validate=True)
+        if (offset != current_size or not raw or len(raw) > 64 * 1024 or
+                current_size + len(raw) > self.manifest[name]["size_bytes"]):
+            raise ValueError("上传块偏移或大小不符合清单")
+        with path.open("ab") as stream:
+            stream.write(raw)
+        return current_size + len(raw)
+
+    def finish(self) -> None:
+        """逐块重新计算本地文件摘要，完成后允许对应的 SDK 请求引用。"""
+        for name, item in self.manifest.items():
+            path = self.directory / name
+            if not path.is_file() or path.stat().st_size != item["size_bytes"]:
+                raise ValueError("上传文件缺失或大小不符")
+            checksum = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(64 * 1024), b""):
+                    checksum.update(chunk)
+            if "sha256:" + checksum.hexdigest() != item["sha256"]:
+                raise ValueError("上传文件 SHA 与清单不符")
+        self.complete = True
+
+
 class SimulatedPlatform:
     """每次只开放一轮：严格检查 RPC 序号、候选文件和完成引用。"""
 
@@ -231,7 +283,7 @@ class SimulatedPlatform:
         """从已确认轮次恢复模拟平台；失败轮次归档后重新下发。"""
         original_manifest = json.loads((self.root / "source_manifest.json").read_text(encoding="utf-8"))
         for path, old_hash in original_manifest["source_sha256"].items():
-            if path.startswith(("submission/", "contest-harness-sdk-1.0.2/")):
+            if path.startswith(("submission/", "contest-harness-sdk-1.0.5/")):
                 if current_manifest["source_sha256"].get(path) != old_hash:
                     raise ValueError(f"续跑期间选手代码或官方 SDK 已变化：{path}")
         baseline = self.root / "artifacts" / "baseline"
@@ -418,7 +470,7 @@ class SimulatedPlatform:
                 "call_id": f"mock-{len(self.history) + 1}-{frame['id']}",
                 "response": {"choices": [{"message": {"role": "assistant", "content": content}}]}}
 
-    def _upload(self, frame: dict, round_dir: Path) -> tuple[dict, Path]:
+    def _upload(self, frame: dict, round_dir: Path, staged: _ChunkedUpload) -> tuple[dict, Path]:
         """核对父血缘、路径、大小与文件 SHA 后保存候选并返回公开测量。"""
         parent_receipt, _ = self.artifacts[self.parent_id]
         parent_sha = next(item["sha256"] for item in parent_receipt["files"]
@@ -431,22 +483,11 @@ class SimulatedPlatform:
                 descriptor.get("code_paths") != [] or
                 descriptor.get("predict_argv") != ["python3", "/app/harness.py", "predict"]):
             raise ValueError("候选声明与当前工业模型协议不一致")
-        files = frame.get("files")
-        if not isinstance(files, list) or not 1 <= len(files) <= 64:
-            raise ValueError("候选文件数量非法")
+        if staged.kind != "candidate" or not staged.complete:
+            raise ValueError("候选引用了未完成的上传")
         identifier = f"candidate-{len(self.history) + 1}-{len(self.artifacts)}"
         directory = round_dir / identifier
-        directory.mkdir()
-        total = 0
-        for item in files:
-            name = item.get("path")
-            if name not in ("checkpoint.npz", "training.json", "history.jsonl"):
-                raise ValueError("候选含未声明的额外文件")
-            raw = base64.b64decode(item["data_base64"], validate=True)
-            total += len(raw)
-            if total > 64 * 1024 * 1024 or (directory / name).exists():
-                raise ValueError("候选大小超限或路径重复")
-            (directory / name).write_bytes(raw)
+        staged.directory.replace(directory)
         if not (directory / "checkpoint.npz").is_file():
             raise ValueError("候选缺少检查点")
         report = json.loads((directory / "training.json").read_text(encoding="utf-8"))
@@ -512,7 +553,12 @@ class SimulatedPlatform:
                  "artifacts": [item[0] for item in self.artifacts.values()],
                  "state_path": str(state_mount) if state_mount else None,
                  "state_sha256": self._state_sha(), "current_validation": {"metrics": self._measure(self.parent_id, previous)},
-                 "resource_limits": {"candidate_upload_bytes_per_round": 64 * 1024 * 1024},
+                 "resource_limits": {"artifact_upload_protocol": "chunked-v1",
+                                     "artifact_bytes": 512 * 1024 * 1024,
+                                     "state_bytes": 512 * 1024 * 1024,
+                                     "candidate_upload_bytes_per_round": 1024 * 1024 * 1024,
+                                     "state_upload_bytes_per_round": 512 * 1024 * 1024,
+                                     "upload_chunk_bytes": 64 * 1024},
                  "wall_seconds": 600}
         inbox, outbox = Queue(), Queue()
         inbox.put(_frame(start))
@@ -537,6 +583,7 @@ class SimulatedPlatform:
         sequence = 0
         call_ids = []
         saved = None
+        uploads: dict[str, _ChunkedUpload] = {}  # 本轮 SDK 已开始的分块上传及完成状态。
         try:
             while True:
                 frame = json.loads(outbox.get(timeout=600))
@@ -579,20 +626,42 @@ class SimulatedPlatform:
                     response = self._model(frame, start)
                     self._observe_audit(audit.model_response, response)
                     call_ids.append(response["call_id"])
+                elif kind == "upload_begin_request":
+                    upload_id = f"upload-{len(uploads) + 1}"
+                    uploads[upload_id] = _ChunkedUpload(
+                        frame.get("kind"), frame.get("files"), round_dir / "uploads" / upload_id)
+                    response = {"type": "upload_begin_response", "id": frame["id"],
+                                "upload_id": upload_id}
+                elif kind == "upload_chunk_request":
+                    staged = uploads.get(frame.get("upload_id"))
+                    if staged is None:
+                        raise ValueError("上传块引用了未知上传 ID")
+                    offset = staged.append(frame.get("path"), frame.get("offset"),
+                                           frame.get("data_base64"))
+                    response = {"type": "upload_chunk_response", "id": frame["id"],
+                                "offset": offset}
+                elif kind == "upload_finish_request":
+                    staged = uploads.get(frame.get("upload_id"))
+                    if staged is None:
+                        raise ValueError("上传完成帧引用了未知上传 ID")
+                    staged.finish()
+                    response = {"type": "upload_finish_response", "id": frame["id"],
+                                "upload_id": frame["upload_id"]}
                 elif kind == "candidate_request":
-                    response, _ = self._upload(frame, round_dir)
+                    staged = uploads.get(frame.get("upload_id"))
+                    if staged is None:
+                        raise ValueError("候选引用了未知上传 ID")
+                    response, _ = self._upload(frame, round_dir, staged)
                     self._observe_audit(audit.candidate_uploaded, response)
                 elif kind == "state_request":
                     if frame.get("parent_state_sha256") != self._state_sha():
                         raise ValueError("状态保存引用了错误的轮次初始状态")
+                    staged = uploads.get(frame.get("upload_id"))
+                    if (staged is None or staged.kind != "state" or not staged.complete or
+                            set(staged.manifest) != {"zhixun_state.json"}):
+                        raise ValueError("状态引用了未完成的上传")
                     state_dir = round_dir / "saved_state"
-                    state_dir.mkdir(exist_ok=False)
-                    if len(frame.get("files", [])) != 1:
-                        raise ValueError("状态必须包含一份本轮状态文件")
-                    for item in frame["files"]:
-                        if item["path"] != "zhixun_state.json":
-                            raise ValueError("状态包含未声明的文件")
-                        (state_dir / item["path"]).write_bytes(base64.b64decode(item["data_base64"], validate=True))
+                    staged.directory.replace(state_dir)
                     saved = state_dir
                     response = {"type": "state_response", "id": frame["id"],
                                 "state_sha256": self._state_sha(state_dir)}

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SDK_ROOT / "submission"))
-sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.2"))
+sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.5"))
 
 from contest_harness.predict import serve_predictions  # noqa: E402
 from contest_submission import predict as sdk_predict  # noqa: E402
@@ -22,6 +22,7 @@ from zhixun_sdk.c_lstm import FORMAT, LSTMModel, train_candidate  # noqa: E402
 from zhixun_sdk.industrial import load_model, predict_one, reset_online_prediction_state  # noqa: E402
 
 
+@unittest.skip("C LSTM 已退出提交路径；历史探索脚本单独保留")
 class LSTMContractTests(unittest.TestCase):
     """用公开 C 样本复现首候选与下一代候选的最小真实训练。"""
 

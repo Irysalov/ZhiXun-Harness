@@ -18,5 +18,4 @@ SDK/industrial_baselines/
 SDK/simulator/
 SDK/submission/zhixun_sdk/c_lstm.py
 SDK/submission/zhixun_sdk/bearing_paper_first.py
-SDK/submission/industrial_models/cpu-b-rul-20261110-v1/baselines/history.py
 SDK/submission/industrial_models/cpu-c-guide-20261110-v1/baselines/fpt_labels.py

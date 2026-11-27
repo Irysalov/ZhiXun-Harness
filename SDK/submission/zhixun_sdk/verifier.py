@@ -153,10 +153,16 @@ def verify_candidate(rnd, candidate: Candidate, round_data: RoundData,
     submission_config = {**plan,
                          "pool": {key: value for key, value in candidate.pool_summary.items()
                                   if key != "training_ids"},
-                         "parent_sha256": parent_sha, "pool_sha256": candidate.pool_sha256}
+                         "parent_sha256": parent_sha, "pool_sha256": candidate.pool_sha256,
+                         "parent_weights_reused": candidate.training_report.get("configuration", {}).get(
+                             "parent_weights_reused", True)}
+    # B 首次改为单层 CNN 时会重新初始化新网络，提交说明须与训练报告一致。
+    reused_parent_weights = submission_config["parent_weights_reused"]
+    change_summary = ("从 SDK 父检查点续训；实际配置和数据摘要见 configuration" if reused_parent_weights
+                      else "读取 SDK 父检查点后初始化新网络并训练；未沿用父权重，实际配置见 configuration")
     submitted_candidate = rnd.submit_candidate(
         candidate.directory, hypothesis=plan["reason"],
-        change_summary="从 SDK 父检查点续训；实际配置和数据摘要见 configuration",
+        change_summary=change_summary,
         configuration=submission_config, seed=task_config["seed"],
         checkpoint_paths=["checkpoint.npz"], code_paths=[], predict_argv=PREDICT_ARGV)
     if use_fixed_validation:

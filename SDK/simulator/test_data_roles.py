@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,10 +17,10 @@ import numpy as np
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SDK_ROOT))
-sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.2"))
+sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.5"))
 sys.path.insert(0, str(SDK_ROOT / "submission"))
 
-from simulator.host import (PYTRIO_MODEL_ID, PYTRIO_MODEL_IDS, SimulatedPlatform, baseline_fixture_root,
+from simulator.host import (PYTRIO_MODEL_ID, PYTRIO_MODEL_IDS, SimulatedPlatform, _ChunkedUpload, baseline_fixture_root,
                             Round, source_manifest, verify_local_sources)  # noqa: E402
 from simulator.audit import RoundAudit  # noqa: E402
 from simulator.experiments import (_group, grouped_arrival_batches, load_public,
@@ -1195,6 +1197,30 @@ class GateCalibrationTests(unittest.TestCase):
                 for batch in arrivals:
                     self.assertEqual({_group(task, row).split(":")[0] for row in batch},
                                      {"fd001", "fd002", "fd003", "fd004"})
+
+
+class ChunkedUploadTests(unittest.TestCase):
+    """核对模拟平台按 SDK 1.0.5 接收文件块并拒绝损坏内容。"""
+
+    def test_file_size_offset_and_digest_are_checked(self):
+        """正确块可完成上传；错误偏移和错误摘要不得进入候选处理。"""
+        content = b"checkpoint"
+        manifest = [{"path": "checkpoint.npz", "size_bytes": len(content),
+                     "sha256": "sha256:" + hashlib.sha256(content).hexdigest()}]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            upload = _ChunkedUpload("candidate", manifest, root / "valid")
+            with self.assertRaisesRegex(ValueError, "偏移"):
+                upload.append("checkpoint.npz", 1, base64.b64encode(content).decode())
+            self.assertEqual(upload.append("checkpoint.npz", 0,
+                                           base64.b64encode(content).decode()), len(content))
+            upload.finish()
+            self.assertTrue(upload.complete)
+            corrupted = _ChunkedUpload("candidate", manifest, root / "corrupted")
+            corrupted.append("checkpoint.npz", 0,
+                             base64.b64encode(b"wrong-data").decode())
+            with self.assertRaisesRegex(ValueError, "SHA"):
+                corrupted.finish()
 
 
 if __name__ == "__main__":

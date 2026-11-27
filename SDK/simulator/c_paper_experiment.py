@@ -17,7 +17,7 @@ import torch
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SDK_ROOT))
-sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.2"))
+sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.5"))
 sys.path.insert(0, str(SDK_ROOT / "submission"))
 
 from simulator.c_paper_networks import (causal_windows, fit_preprocessing,  # noqa: E402

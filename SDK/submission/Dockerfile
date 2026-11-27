@@ -12,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ZHIXUN_RELEASE_PROFILE=1 \
     ZHIXUN_C_TRAIN_POLICY=baseline-only
 
-# B 只启用十点因果输入、随机初始化的 32 通道单层 CNN。
+# B 使用十点因果输入、随机初始化的 32 通道单层 CNN。
 # C 的训练尝试默认限制为单次 1 epoch，并继续沿用平台父模型。
 ENV ZHIXUN_B_SEQUENCE_LENGTH=10 \
     ZHIXUN_B_CNN_MODE=single \
@@ -30,9 +30,9 @@ RUN echo "666dbfb6ec68962c033a450943ded891bed2d54e6755e35e5835d63f4f6931d5  /tmp
     && rm -r /tmp/wheels
 
 # SDK 源码保持官方原样，训练和预测代码只放在独立选手目录。
-COPY SDK/contest-harness-sdk-1.0.2/pyproject.toml /tmp/contest-sdk/pyproject.toml
-COPY SDK/contest-harness-sdk-1.0.2/README.md /tmp/contest-sdk/README.md
-COPY SDK/contest-harness-sdk-1.0.2/contest_harness/ /tmp/contest-sdk/contest_harness/
+COPY SDK/contest-harness-sdk-1.0.5/pyproject.toml /tmp/contest-sdk/pyproject.toml
+COPY SDK/contest-harness-sdk-1.0.5/README.md /tmp/contest-sdk/README.md
+COPY SDK/contest-harness-sdk-1.0.5/contest_harness/ /tmp/contest-sdk/contest_harness/
 RUN python -m pip install --no-index --no-deps --no-build-isolation --no-cache-dir /tmp/contest-sdk \
     && rm -r /tmp/contest-sdk
 
@@ -43,7 +43,8 @@ COPY SDK/submission/zhixun_sdk/ /app/zhixun_sdk/
 WORKDIR /app
 USER 65534:65534
 RUN python3 /app/harness.py describe
+RUN python3 -c "from contest_harness import SDK_VERSION; assert SDK_VERSION == '1.0.5'"
 RUN python3 -c "from contest_submission import predict; from zhixun_sdk.industrial import predict_one, predict_rows, original_modules; assert all(map(callable, (predict, predict_one, predict_rows))); [original_modules(task) for task in ('A', 'B', 'C')]"
-RUN python3 -c "from pathlib import Path; excluded=('zhixun_sdk/c_lstm.py', 'zhixun_sdk/bearing_paper_first.py', 'industrial_models/cpu-b-rul-20261110-v1/baselines/history.py', 'industrial_models/cpu-c-guide-20261110-v1/baselines/fpt_labels.py'); assert all(not Path('/app', name).exists() for name in excluded), excluded"
+RUN python3 -c "from pathlib import Path; from zhixun_sdk.industrial import bearing_history_module; assert callable(bearing_history_module().HistoryPredictor); excluded=('zhixun_sdk/c_lstm.py', 'zhixun_sdk/bearing_paper_first.py', 'industrial_models/cpu-c-guide-20261110-v1/baselines/fpt_labels.py'); assert all(not Path('/app', name).exists() for name in excluded), excluded"
 
 ENTRYPOINT ["python3", "/app/harness.py"]

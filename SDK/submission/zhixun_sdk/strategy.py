@@ -27,7 +27,7 @@ def c_train_policy() -> str:
 
 
 def validate_release_configuration(task_id: str) -> None:
-    """提交镜像只运行 A 原模型、B 32 通道 CNN 和 C 原模型的选定路径。"""
+    """当前镜像只运行 A 原模型、B 32 通道单层 CNN 和 C 原模型。"""
     if os.environ.get("ZHIXUN_RELEASE_PROFILE") != "1":
         return
     if os.environ.get("ZHIXUN_SPLIT_MODE", "stable-three-way") != "stable-three-way":
@@ -40,7 +40,7 @@ def validate_release_configuration(task_id: str) -> None:
                     "ZHIXUN_B_SINGLE_ARCHITECTURE": "3x32-mean-12",
                     "ZHIXUN_B_FIXED_NORMALIZATION_BLEND": "1"}
         if any(os.environ.get(name) != value for name, value in expected.items()):
-            raise ValueError("提交镜像的 B 网络必须是已选定的 32 通道单层 CNN")
+            raise ValueError("当前镜像的 B 网络必须是已选定的 32 通道单层 CNN")
         if (os.environ.get("ZHIXUN_B_CNN_ABLATION", "baseline") != "baseline" or
                 os.environ.get("ZHIXUN_B_HISTORY_MODE", "none") != "none" or
                 os.environ.get("ZHIXUN_B_BEARING_WEIGHTING", "sample") != "sample" or
@@ -64,8 +64,6 @@ def training_epoch_limit(task_id: str) -> int | None:
     if task_id == "C":
         if c_train_policy() == "baseline-only":
             return 1
-        if os.environ.get("ZHIXUN_C_ARCHITECTURE") == "lstm":
-            return 80  # 双向 LSTM 的 CPU 实验上限，给 SDK 门控及完成帧预留时间。
         return C_MAX_EPOCHS
     if task_id != "B":
         return None
@@ -85,8 +83,6 @@ def fixed_normalization_blend(task_id: str) -> float | None:
     """读取 B/C 结构对照的归一化比例；未设置时仍由训练方案决定。"""
     if task_id not in ("B", "C"):
         return None
-    if task_id == "C" and os.environ.get("ZHIXUN_C_ARCHITECTURE") == "lstm":
-        return 0.0  # LSTM 首次单独拟合合法训练池，后续 0 表示不混入新池统计量。
     setting = os.environ.get(f"ZHIXUN_{task_id}_FIXED_NORMALIZATION_BLEND")
     if setting is None:
         return None
@@ -214,17 +210,6 @@ def build_context(rnd, round_evidence: dict, experience_events: list[dict],
             "候选会提交并记录 gate 指标，但本轮始终保留父模型用于下一批。")
         context["plan_options"]["epochs"] = "可提议正整数；程序实际只训练 1 epoch，并保留原请求供审阅。"
     cnn_mode = os.environ.get(f"ZHIXUN_{rnd.dataset_key}_CNN_MODE")  # 本次实验固定的网络迁移方案。
-    if rnd.dataset_key == "C" and os.environ.get("ZHIXUN_C_ARCHITECTURE") == "lstm":
-        context["industrial_model_architecture"] = {
-            "mode": "two-layer-bidirectional-lstm", "window_length": 30,
-            "meaning": "输入当前及此前最多 29 个循环的工况和传感器；六个工况类别只由首轮合法训练池拟合。"
-                       "网络在窗口内部双向计算，但不读取当前循环之后的数据。"
-                       "预测端没有发动机编号，按训练池标定的特征跳变门槛断开匿名历史。",
-            "control": "你可选择是否训练、训练池、学习率、epoch、批量、优化器和正则化。"
-                       "网络结构固定，归一化统计量继承首轮训练池。",
-        }
-        context["plan_options"]["normalization_blend"] = (
-            "LSTM 固定为 0：首次建网从首轮合法训练池拟合统计量；后续不再混入新训练池统计量。")
     if cnn_mode in ("residual", "converted", "paper", "single", "paper-first"):
         ablation = os.environ.get("ZHIXUN_B_CNN_ABLATION", "baseline")  # B 论文首层的单因素消融项。
         context["industrial_model_architecture"] = {
