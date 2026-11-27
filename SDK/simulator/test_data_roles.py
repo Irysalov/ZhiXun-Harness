@@ -19,22 +19,22 @@ sys.path.insert(0, str(SDK_ROOT / "contest-harness-sdk-1.0.2"))
 sys.path.insert(0, str(SDK_ROOT / "submission"))
 
 from simulator.host import (PYTRIO_MODEL_ID, PYTRIO_MODEL_IDS, SimulatedPlatform, baseline_fixture_root,
-                            source_manifest, verify_local_sources)  # noqa: E402
+                            Round, source_manifest, verify_local_sources)  # noqa: E402
 from simulator.audit import RoundAudit  # noqa: E402
 from simulator.experiments import (_group, grouped_arrival_batches, load_public,
                                    score_group_names)  # noqa: E402
 from simulator.run import prepare_snapshots  # noqa: E402
 from zhixun_sdk.data_roles import RoundData, assign_structured_roles, split_round  # noqa: E402
-from zhixun_sdk.experience import summarize_round  # noqa: E402
+from zhixun_sdk.experience import model_experience, summarize_round  # noqa: E402
 from zhixun_sdk.industrial import FeatureCache, load_model, original_modules, predict_rows  # noqa: E402
 from zhixun_sdk.improver import request_plan, validate_plan  # noqa: E402
 from zhixun_sdk.monitoring import (available_monitoring_history, evidence,
                                    performance_history_settings, recent_reference_rows,
-                                   select_performance_history)  # noqa: E402
+                                   select_performance_history, training_permission)  # noqa: E402
 from zhixun_sdk.platform_data import PublicData, receive_public  # noqa: E402
-from zhixun_sdk.strategy import build_context  # noqa: E402
+from zhixun_sdk.strategy import STRATEGY_VERSION, build_context, round_time_budget  # noqa: E402
 from zhixun_sdk.system_state import digest, save_state  # noqa: E402
-from zhixun_sdk.target import build_training_pool  # noqa: E402
+from zhixun_sdk.target import build_training_pool, candidate_fingerprint  # noqa: E402
 from zhixun_sdk.verifier import group_guard, local_gate, verify_candidate  # noqa: E402
 
 
@@ -146,6 +146,33 @@ class DataRoleTests(unittest.TestCase):
         self.assertFalse({row["id"] for row in divided.selection_rows} &
                          {row["id"] for row in divided.gate_rows})
 
+    def test_c_structured_gate_covers_uneven_fd_subsets_across_rounds(self):
+        """多工况发动机数量不均时，累计 gate 覆盖四个 FD 且整机角色固定。"""
+        prior = {}  # 已分配发动机身份到训练或 gate 的角色，模拟跨轮状态。
+        allocated = {}  # 记录两轮所有样本的用途，检查不发生跨用途复用。
+        for counts in ({"fd001": 2, "fd002": 4, "fd003": 1, "fd004": 3},
+                       {"fd001": 2, "fd002": 4, "fd003": 1, "fd004": 3}):
+            rows = []  # 每台新发动机只取一个循环，便于直接核对设备角色。
+            for subset, count in counts.items():
+                start = 1 + sum(device.startswith(subset + ":") for device in prior)
+                rows.extend({"id": f"{subset}_train_u{unit:04d}_c00001"}
+                            for unit in range(start, start + count))
+            roles = assign_structured_roles("C", rows, prior_engine_roles=prior)
+            self.assertIsNotNone(roles)
+            for row in rows:
+                identity = row["id"]
+                device = identity.rsplit("_c", 1)[0].replace("_train_u", ":")
+                self.assertNotIn(device, prior)
+                prior[device] = roles[identity]
+                allocated[identity] = roles[identity]
+        gate_subsets = {device.split(":", 1)[0] for device, role in prior.items()
+                        if role == "gate"}
+        train_subsets = {device.split(":", 1)[0] for device, role in prior.items()
+                         if role == "train"}
+        self.assertEqual(gate_subsets, {"fd001", "fd002", "fd003", "fd004"})
+        self.assertEqual(train_subsets, gate_subsets)
+        self.assertEqual(len(allocated), len(prior))
+
     def test_ks_reference_uses_recent_arrivals_across_parent_changes(self):
         """K-S 参考按到达轮次选择，不因父模型续训后训练池变化而改变。"""
         rows = [{"id": f"round-{round_index}-{position}"}
@@ -205,6 +232,19 @@ class DataRoleTests(unittest.TestCase):
                          (1, 2))
         self.assertEqual(set(predicted_ids), {row["id"] for row in older + recent})
         self.assertEqual(first_round["supervised"]["level"], "no_reference")
+
+    def test_optional_program_training_threshold(self):
+        """硬门槛仅在监测性能明确退化时放行，默认仍交给模型决定。"""
+        evidence_data = {"new_rows": 25, "reference_rows": 50,
+                         "supervised": {"level": "warning"}}
+        self.assertTrue(training_permission(evidence_data, "model")["allowed"])
+        self.assertFalse(training_permission(evidence_data, "performance-drift")["allowed"])
+        evidence_data["supervised"]["level"] = "no_reference"
+        self.assertFalse(training_permission(evidence_data, "performance-drift")["allowed"])
+        evidence_data["supervised"]["level"] = "drift"
+        self.assertTrue(training_permission(evidence_data, "performance-drift")["allowed"])
+        with self.assertRaisesRegex(ValueError, "训练触发策略"):
+            training_permission(evidence_data, "invalid")
 
     def test_a_compares_only_classes_present_in_both_monitor_windows(self):
         """A 的退化幅度只取两段都有足够标签的类别，避免类别构成变化误报警。"""
@@ -397,6 +437,49 @@ class LocalAuditTests(unittest.TestCase):
             self.assertNotIn("test-only-secret", json.dumps(transcript, ensure_ascii=False))
             self.assertNotIn("官方任务", events)
 
+    def test_program_threshold_blocks_train_and_keeps_parent(self):
+        """首轮无历史参照时，SDK 仍确认 Train 被拦截后的父模型决定。"""
+        train, validation = self._public_rows("B")
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            root = Path(temporary) / "platform"  # 本测试的独立模拟平台目录。
+            platform = SimulatedPlatform("B", [train], validation, root, model_action="Train")
+            with patch.dict(os.environ, {"ZHIXUN_TRAIN_TRIGGER_POLICY": "performance-drift"}):
+                result = platform.run_round(1)
+            state = json.loads((root / "round-01" / "saved_state" /
+                                "zhixun_state.json").read_text(encoding="utf-8"))
+            event = state["events"][0]  # SDK 已提交并继承的首轮事实。
+            self.assertEqual(result["selected_artifact_id"], "baseline")
+            self.assertEqual(event["plan"]["action"], "Train")
+            self.assertEqual(event["decision"], "Keep")
+            self.assertEqual(event["trial_results"], [])
+            self.assertEqual(event["training_permission"]["policy"], "performance-drift")
+            self.assertFalse(event["training_permission"]["allowed"])
+            self.assertIn("程序训练门槛未通过", event["reason"])
+
+    def test_missing_platform_wall_seconds_still_trains_and_finishes(self):
+        """官方 start 帧可不含 wall_seconds；训练与完成帧仍要正常走完。"""
+        train, validation = self._public_rows("A")
+        original_start = Round.start  # 保留 SDK 原入口，只模拟平台省略可选的时限字段。
+
+        def start_without_wall_seconds(reader, writer):
+            """让本轮 SDK 对象与真实缺字段帧一样返回 None。"""
+            rnd = original_start(reader, writer)
+            rnd.wall_seconds = None
+            return rnd
+
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            root = Path(temporary) / "platform"
+            platform = SimulatedPlatform("A", [train], validation, root, model_action="Train")
+            with patch.object(Round, "start", side_effect=start_without_wall_seconds):
+                result = platform.run_round(1)
+            state = json.loads((root / "round-01" / "saved_state" /
+                                "zhixun_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(round_time_budget(SimpleNamespace(wall_seconds=None))["source"],
+                             "harness_default")
+            self.assertEqual(result["configuration"]["action"], "Train")
+            self.assertNotEqual(state["events"][-1]["decision"], "FallbackKeep")
+            self.assertTrue(state["events"][-1]["trial_results"])
+
     def test_invalid_plan_keeps_both_raw_replies(self):
         """首次无效回复和格式修复回复逐次保存，最终方案仍显示为无。"""
         train, validation = self._public_rows("A")
@@ -499,10 +582,28 @@ class LocalAuditTests(unittest.TestCase):
             attempts.append(result)
             return {**result, "accepted": False, "reason": "测试首次拒绝"} if len(attempts) == 1 else result
 
+        def revise_after_rejection(frame, start):
+            """模拟训练师看到首败后改变学习率，形成真正不同的第二个候选。"""
+            reply = original_model(frame, start)
+            user_text = next(item["content"] for item in reversed(frame["messages"])
+                             if item["role"] == "user")
+            try:
+                context = json.loads(user_text)
+            except json.JSONDecodeError:
+                return reply
+            if "previous_trial" in context and "base_training" in context:
+                proposal = json.loads(reply["response"]["choices"][0]["message"]["content"])
+                proposal["learning_rate"] /= 2
+                proposal["reason"] = "首个候选未通过，降低学习率再试"
+                reply["response"]["choices"][0]["message"]["content"] = json.dumps(proposal)
+            return reply
+
         with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
             root = Path(temporary) / "platform"
             platform = SimulatedPlatform("B", [train], validation, root, model_action="Train")
-            with patch("zhixun_sdk.verifier.local_gate", side_effect=reject_once):
+            original_model = platform._model
+            with patch.object(platform, "_model", side_effect=revise_after_rejection), \
+                    patch("zhixun_sdk.verifier.local_gate", side_effect=reject_once):
                 result = platform.run_round(1)
             state = json.loads((root / "round-01" / "saved_state" /
                                 "zhixun_state.json").read_text(encoding="utf-8"))
@@ -514,6 +615,40 @@ class LocalAuditTests(unittest.TestCase):
             parent_hashes = {json.loads(path.read_text(encoding="utf-8"))["parent_checkpoint_sha256"]
                              for path in reports}
             self.assertEqual(len(parent_hashes), 1)
+
+    def test_duplicate_candidate_is_skipped_within_and_across_rounds(self):
+        """同一父模型、训练池和参数在本轮与下一轮都只执行一次续训。"""
+        train, validation = self._public_rows("A")
+        actual_gate = local_gate
+
+        def reject_candidate(*args, **kwargs):
+            """保留真实门控指标，只强制拒绝以复核下一次同方案是否跳过训练。"""
+            return {**actual_gate(*args, **kwargs), "accepted": False,
+                    "reason": "测试门控拒绝"}
+
+        with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
+            root = Path(temporary) / "platform"
+            platform = SimulatedPlatform("A", [train, train], validation, root,
+                                         model_action="Train")
+            with patch("zhixun_sdk.verifier.local_gate", side_effect=reject_candidate):
+                first = platform.run_round(1)
+                second = platform.run_round(2)
+            first_state = json.loads((root / "round-01" / "saved_state" /
+                                      "zhixun_state.json").read_text(encoding="utf-8"))
+            second_state = json.loads((root / "round-02" / "saved_state" /
+                                       "zhixun_state.json").read_text(encoding="utf-8"))
+            first_trials = first_state["events"][-1]["trial_results"]
+            second_trials = second_state["events"][-1]["trial_results"]
+            self.assertEqual(first["selected_artifact_id"], "baseline")
+            self.assertEqual(second["selected_artifact_id"], "baseline")
+            self.assertEqual([trial.get("status") for trial in first_trials],
+                             [None, "duplicate_candidate", "duplicate_candidate"], first_trials)
+            self.assertEqual([trial["status"] for trial in second_trials],
+                             ["duplicate_candidate"] * 3)
+            self.assertTrue(all(trial["duplicate_of"] == {"round": 1, "attempt": 1}
+                                for trial in second_trials))
+            reports = list(root.glob("round-*/workspace/zhixun-*/trial-*/candidate/training.json"))
+            self.assertEqual(len(reports), 1)
 
 
 class SourceIdentityTests(unittest.TestCase):
@@ -544,6 +679,35 @@ class SourceIdentityTests(unittest.TestCase):
 
 class TrainingExtensionTests(unittest.TestCase):
     """核验新旧选样比例、AdamW 计算及 KL 续训的真实执行。"""
+
+    def test_candidate_fingerprint_uses_effective_training_inputs_for_all_tasks(self):
+        """三任务都按父权重、有序训练行与有效参数去重，文字理由不影响结果。"""
+        rows = [{"id": "row-1", "answer": 1}, {"id": "row-2", "answer": 2}]
+        plan = {"epochs": 5, "learning_rate": .001, "batch_size": 16,
+                "optimizer": "AdamW", "weight_decay": .01,
+                "regularization": "none", "regularization_strength": 0,
+                "normalization_blend": 0, "reason": "首次方案"}
+        with patch.dict(os.environ, {}, clear=True):
+            for task_id in ("A", "B", "C"):
+                with self.subTest(task=task_id):
+                    signature = candidate_fingerprint(task_id, "parent-a", rows, plan)
+                    self.assertEqual(signature, candidate_fingerprint(
+                        task_id, "parent-a", rows,
+                        {**plan, "reason": "换一种说法", "next_train_fraction": .5,
+                         "requested_epochs": 999}))
+                    self.assertEqual(signature, candidate_fingerprint(
+                        task_id, "parent-a", rows,
+                        {**plan, "pool_mode": "recent-three", "old_new_ratio": 1.0}))
+                    self.assertNotEqual(signature, candidate_fingerprint(
+                        task_id, "parent-b", rows, plan))
+                    self.assertNotEqual(signature, candidate_fingerprint(
+                        task_id, "parent-a", list(reversed(rows)), plan))
+                    self.assertNotEqual(signature, candidate_fingerprint(
+                        task_id, "parent-a", rows, {**plan, "learning_rate": .0005}))
+            plain_b_signature = candidate_fingerprint("B", "parent-a", rows, plan)
+            with patch.dict(os.environ, {"ZHIXUN_B_SEQUENCE_LENGTH": "5"}):
+                self.assertNotEqual(plain_b_signature,
+                                    candidate_fingerprint("B", "parent-a", rows, plan))
 
     def test_adaptive_normalization_keeps_parent_predictions_before_training(self):
         """三任务换算归一化后保留父预测、步数和可重载的优化器状态。"""
@@ -592,6 +756,70 @@ class TrainingExtensionTests(unittest.TestCase):
         self.assertEqual((summary["selected_old"], summary["selected_new"]), (5, 5))
         self.assertEqual([row["id"] for row in first], [row["id"] for row in second])
         self.assertFalse({row["id"] for row in first} - {row["id"] for row in old + new})
+
+    def test_b_sequence_pool_selects_contiguous_old_and_new_segments(self):
+        """部分回放跨轴承和寿命阶段取连续段，且只选合法已下发行。"""
+        old = [{"id": f"xjtu_Bearing{bearing}_5_s{index:06d}"}
+               for bearing in (1, 2) for index in range(1, 16)]
+        new = [{"id": f"xjtu_Bearing{bearing}_5_s{index:06d}"}
+               for bearing in (1, 2) for index in range(21, 36)]
+        state = {"historical_ids": [row["id"] for row in old],
+                 "first_seen": {row["id"]: 2 for row in new}}
+        plan = {"pool_mode": "all-untrained", "new_data_fraction": .5,
+                "old_new_ratio": 1.0}
+        settings = {"ZHIXUN_B_CONTIGUOUS_REPLAY": "1", "ZHIXUN_B_SEQUENCE_LENGTH": "5"}
+        with patch.dict(os.environ, settings):
+            pool, summary = build_training_pool(old + new, new, state, plan, 2, "parent", task_id="B")
+            repeated, _ = build_training_pool(list(reversed(old + new)), list(reversed(new)),
+                                              state, plan, 2, "parent", task_id="B")
+            full, full_summary = build_training_pool(
+                old + new, new, state,
+                {**plan, "new_data_fraction": 1, "old_new_ratio": None},
+                2, "parent", task_id="B")
+        self.assertEqual((summary["selected_old"], summary["selected_new"]), (15, 15))
+        self.assertEqual((summary["old_sampling"], summary["new_sampling"]),
+                         ("bearing-contiguous", "bearing-contiguous"))
+        self.assertEqual({row["id"] for row in pool}, {row["id"] for row in repeated})
+        for selected in (pool[:15], pool[15:]):
+            for bearing in (1, 2):
+                snapshots = sorted(int(row["id"].rsplit("_s", 1)[1]) for row in selected
+                                   if f"Bearing{bearing}_5" in row["id"])
+                longest = current = 0  # 最长连续快照数，用来确认有效的五步窗口。
+                previous = None
+                for snapshot in snapshots:
+                    current = current + 1 if previous is not None and snapshot == previous + 1 else 1
+                    longest = max(longest, current)
+                    previous = snapshot
+                self.assertGreaterEqual(longest, 5)
+        self.assertEqual(full, old + new)
+        self.assertEqual((full_summary["old_sampling"], full_summary["new_sampling"]),
+                         ("all", "all"))
+
+        with patch.dict(os.environ, settings):
+            no_old, no_old_summary = build_training_pool(
+                old + new, new, state, {**plan, "old_new_ratio": 0},
+                2, "parent", task_id="B")
+        self.assertEqual(len(no_old), 15)
+        self.assertEqual(no_old_summary["old_sampling"], "none")
+
+    def test_b_sequence_pool_falls_back_for_opaque_ids(self):
+        """平台 ID 不含轴承编号时仍按旧哈希规则选样，不推测设备身份。"""
+        old = [{"id": f"opaque-old-{index}"} for index in range(12)]
+        new = [{"id": f"opaque-new-{index}"} for index in range(12)]
+        state = {"historical_ids": [row["id"] for row in old],
+                 "first_seen": {row["id"]: 2 for row in new}}
+        plan = {"pool_mode": "all-untrained", "new_data_fraction": .5,
+                "old_new_ratio": 1.0}
+        with patch.dict(os.environ, {"ZHIXUN_B_CONTIGUOUS_REPLAY": "1",
+                                 "ZHIXUN_B_SEQUENCE_LENGTH": "5"}):
+            fallback, summary = build_training_pool(old + new, new, state, plan, 2,
+                                                    "parent", task_id="B")
+            other_task, other_summary = build_training_pool(old + new, new, state, plan, 2,
+                                                            "parent", task_id="A")
+        self.assertEqual(fallback, other_task)
+        self.assertEqual((summary["old_sampling"], summary["new_sampling"]),
+                         ("hash-unrecognized-id", "hash-unrecognized-id"))
+        self.assertEqual(other_summary["old_sampling"], "hash")
 
     def test_adamw_decay_and_kl_fit_use_parent_state(self):
         """AdamW 只在权重上增加解耦衰减，KL 候选保留真实父模型继续训练。"""
@@ -658,9 +886,33 @@ class StrategyIsolationTests(unittest.TestCase):
                                 {"learning_rate": 0.001, "batch_size": 32}, {})
         visible = context["recent_experience"][0]
         self.assertEqual(set(visible), {"round", "new_rows", "supervised_level", "ks_alarm",
-                                        "plan", "selection_gain", "decision", "trial_results"})
+                                        "plan", "selection_gain", "decision", "execution",
+                                        "trial_results"})
         self.assertNotIn("GATE_PRIVATE_RESULT", json.dumps(context, ensure_ascii=False))
         self.assertNotIn("12345", json.dumps(context, ensure_ascii=False))
+
+    def test_blocked_train_is_not_returned_as_completed_training(self):
+        """把被程序拦截的方案标成未执行，避免下一轮误认权重已更新。"""
+        blocked_event = {"round": 1, "new_rows": 25, "supervised_level": "no_reference",
+                         "ks_alarm": None, "plan": {"action": "Train", "normalization_blend": .5},
+                         "decision": "Keep", "trial_results": [],
+                         "training_permission": {"policy": "performance-drift", "allowed": False}}
+        summary = model_experience([blocked_event])[0]  # 给下一轮模型的过滤后历史。
+        self.assertEqual(summary["plan"]["action"], "Train")
+        self.assertEqual(summary["execution"], {
+            "status": "blocked_by_program", "attempts": 0,
+            "completed_candidates": 0, "skipped_duplicates": 0,
+            "model_promoted": False})
+        self.assertEqual(summary["trial_results"], [])
+
+        def model(messages, **kwargs):
+            """让经验诊断仅返回空的合法原因选择。"""
+            return SimpleNamespace(text='{"hypothesis_codes":[],"next_adjustments":[]}',
+                                   call_id="blocked-summary")
+
+        diagnosis, _ = summarize_round(SimpleNamespace(model=model, max_output_tokens=512),
+                                       blocked_event)
+        self.assertTrue(any("没有执行续训" in fact for fact in diagnosis["observations"]))
 
     def test_inherited_state_redacts_local_api_key(self):
         """方案原文即使回显本地密钥，也不能把密钥带进下一轮状态。"""
@@ -710,6 +962,75 @@ class StrategyIsolationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "version 只能"):
             validate_plan(plan, evidence, {"task": "regression"})
 
+    def test_b_structure_comparison_fixes_normalization_from_training_pool(self):
+        """B 结构对照记录模型原建议，并在实际训练方案中使用固定比例。"""
+        proposed = {"action": "Train", "reason": "检验训练池归一化", "epochs": 2,
+                    "learning_rate": .001, "batch_size": 32, "pool_mode": "all-untrained",
+                    "normalization_blend": 0}
+        evidence = {"data_roles": {"pending_train": 10, "gate": 4}}
+        with patch.dict(os.environ, {"ZHIXUN_B_FIXED_NORMALIZATION_BLEND": "1"}):
+            result = validate_plan(proposed, evidence, {"profile": "B", "task": "regression"})
+        self.assertEqual(result["normalization_blend"], 1.0)
+        self.assertEqual(result["requested_normalization_blend"], 0.0)
+
+    @patch.dict(os.environ, {"ZHIXUN_C_TRAIN_POLICY": "standard"})
+    def test_c_epoch_limit_preserves_training_and_ab_ranges(self):
+        """C 的高 epoch 请求被截到上限；A/B 的原训练范围不变。"""
+        proposed = {"action": "Train", "reason": "比较跨设备误差", "epochs": 4500,
+                    "learning_rate": .001, "batch_size": 128, "pool_mode": "all-untrained"}
+        evidence = {"data_roles": {"pending_train": 20, "gate": 10}}
+        c_plan = validate_plan(proposed, evidence, {"profile": "C", "task": "regression"})
+        self.assertEqual(c_plan["epochs"], 500)
+        self.assertEqual(c_plan["requested_epochs"], 4500)
+        self.assertEqual(proposed["epochs"], 4500)
+        for task_id, task_type in (("A", "classification"), ("B", "regression")):
+            result = validate_plan(proposed, evidence, {"profile": task_id, "task": task_type})
+            self.assertEqual(result["epochs"], 4500)
+            self.assertNotIn("requested_epochs", result)
+        rnd = SimpleNamespace(dataset_key="C", round_index=1, wall_seconds=600,
+                              max_output_tokens=1024)
+        context = build_context(rnd, evidence, [],
+                                {"profile": "C", "task": "regression",
+                                 "learning_rate": .001, "batch_size": 128}, {})
+        self.assertIn("最多 500", context["plan_options"]["epochs"])
+        self.assertTrue(any("500 epoch" in item and "不要继续增大或重复" in item
+                            for item in context["decision_requirements"]))
+        earlier_failure = {"round": 1, "trial_results": [{
+            "attempt": 2, "plan": {"epochs": 500},
+            "evaluation": {"metric": "rmse", "gain": -0.02,
+                           "parent": 50.0, "candidate": 51.0}}]}
+        later_rounds = [{"round": number, "trial_results": []} for number in (2, 3, 4)]
+        remembered = build_context(rnd, evidence, [earlier_failure, *later_rounds],
+                                   {"profile": "C", "task": "regression",
+                                    "learning_rate": .001, "batch_size": 128}, {})
+        self.assertEqual(remembered["epoch_limit_feedback"]["count"], 1)
+        self.assertEqual(remembered["epoch_limit_feedback"]["latest"]["round"], 1)
+
+    def test_optional_b_epoch_limit_matches_prompt_and_actual_plan(self):
+        """只在显式启用 B 实验开关时，把超额请求截到 500 并记录原请求。"""
+        proposed = {"action": "Train", "reason": "比较单候选训练预算", "epochs": 800,
+                    "learning_rate": .001, "batch_size": 128, "pool_mode": "all-untrained"}
+        evidence = {"data_roles": {"pending_train": 20, "gate": 10}}
+        task_config = {"profile": "B", "task": "regression",
+                       "learning_rate": .001, "batch_size": 128}
+        rnd = SimpleNamespace(dataset_key="B", round_index=1, wall_seconds=600,
+                              max_output_tokens=1024)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(validate_plan(proposed, evidence, task_config)["epochs"], 800)
+            self.assertNotIn("最多 500", build_context(rnd, evidence, [], task_config,
+                                                      {})["plan_options"]["epochs"])
+            with patch.dict(os.environ, {"ZHIXUN_B_MAX_EPOCHS": "500"}):
+                capped = validate_plan(proposed, evidence, task_config)
+                context = build_context(rnd, evidence, [], task_config, {})
+                self.assertEqual((capped["epochs"], capped["requested_epochs"]), (500, 800))
+                self.assertIn("最多 500", context["plan_options"]["epochs"])
+                self.assertTrue(any("500 epoch" in text for text in context["decision_requirements"]))
+                self.assertEqual(validate_plan(proposed, evidence,
+                                               {**task_config, "profile": "A"})["epochs"], 800)
+            with patch.dict(os.environ, {"ZHIXUN_B_MAX_EPOCHS": "0"}):
+                with self.assertRaisesRegex(ValueError, "ZHIXUN_B_MAX_EPOCHS"):
+                    validate_plan(proposed, evidence, task_config)
+
     def test_no_reference_asks_model_to_decide_and_allows_checked_training(self):
         """新父模型首个新批没有退化参照，但监督样本充分时可提交受门控的候选。"""
         round_evidence = {"new_rows": 30, "supervised": {"level": "no_reference"},
@@ -749,7 +1070,7 @@ class StrategyIsolationTests(unittest.TestCase):
         self.assertIn("K-S 和监督指标是参考证据", first_system_message)
         self.assertIn("next_train_fraction", first_user_context["plan_options"])
         self.assertEqual(first_user_context["objective"]["metric"], "rmse")
-        self.assertEqual(result.trace["strategy_version"], "evidence-and-trials-v2")
+        self.assertEqual(result.trace["strategy_version"], STRATEGY_VERSION)
         self.assertEqual(result.trace["attempts"][0]["raw_text"], "非法方案")
         self.assertEqual(result.trace["attempts"][0]["call_id"], "real-call-1")
         self.assertEqual(result.trace["attempts"][1]["validation"], "call_failed")

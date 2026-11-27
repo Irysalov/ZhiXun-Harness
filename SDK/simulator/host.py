@@ -22,7 +22,8 @@ from contest_harness.round import Round
 
 import contest_submission
 from simulator.audit import RoundAudit, save_run_review
-from zhixun_sdk.industrial import PACKAGE_NAMES, package_root, predict_rows
+from zhixun_sdk.industrial import (PACKAGE_NAMES, load_model, package_root, predict_rows,
+                                   reset_online_prediction_state)
 
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
@@ -174,8 +175,8 @@ class SimulatedPlatform:
     def __init__(self, task_id: str, train_snapshots: list[list[dict]], validation: list[dict],
                  root: Path, *, model_action: str = "NoTrain", score_rows: list[dict] | None = None,
                  train_rounds: tuple[int, ...] = (), model_id: str | None = None,
-                 resume: bool = False):
-        if task_id not in ("A", "B", "C") or model_action not in ("Train", "NoTrain", "InvalidPlan", "Scheduled", "Rule", "PyTRiO"):
+                 resume: bool = False, plan_replay: Path | None = None):
+        if task_id not in ("A", "B", "C") or model_action not in ("Train", "NoTrain", "InvalidPlan", "Scheduled", "Rule", "PyTRiO", "Replay"):
             raise ValueError("模拟任务或模型响应模式无效")
         if model_id is not None and model_action != "PyTRiO":
             raise ValueError("仅真实 PyTRiO 模式可指定模型 ID")
@@ -183,12 +184,25 @@ class SimulatedPlatform:
             raise ValueError("模型 ID 不在允许的 PyTRiO 列表中")
         if model_action == "PyTRiO" and not os.environ.get("PYTRIO_API_KEY"):
             raise ValueError("真实模型模式需要当前进程的 PYTRIO_API_KEY")
+        if (model_action == "Replay") != (plan_replay is not None):
+            raise ValueError("固定方案回放模式必须提供先前 4B 实验摘要")
+        self.replay_plans = {}  # 只保存此前 4B 提出的训练参数；回放文件不含封存评分。
+        if plan_replay is not None:
+            source = json.loads(Path(plan_replay).read_text(encoding="utf-8"))
+            if source.get("task") != task_id or source.get("model_name") != "Qwen/Qwen3.5-4B":
+                raise ValueError("回放源必须是同任务真实 4B 实验")
+            self.replay_plans = {int(round_number): plan
+                                 for round_number, plan in source["plans"].items()}
+            if (any(not 1 <= number <= 10 for number in self.replay_plans) or
+                    any(plan.get("action") != "Train" for plan in self.replay_plans.values())):
+                raise ValueError("回放训练方案无效")
         self.task_id = task_id
         self.train_snapshots = train_snapshots
         self.validation = validation
         self.root = Path(root)
         self.model_action = model_action
-        self.model_name = (model_id or PYTRIO_MODEL_ID) if model_action == "PyTRiO" else "base:Qwen3.8-27B"
+        self.model_name = ((model_id or PYTRIO_MODEL_ID) if model_action == "PyTRiO" else
+                           "replay:Qwen3.5-4B" if model_action == "Replay" else "base:Qwen3.8-27B")
         self.train_rounds = train_rounds
         self.score_rows = score_rows or []
         self.score_history = []
@@ -285,13 +299,23 @@ class SimulatedPlatform:
         config = json.loads((package_root(self.task_id) / "baselines" / "configs" /
                              f"{self.task_id}.json").read_text(encoding="utf-8"))
         prior = os.environ.get("CONTEST_ARTIFACT_PATH")
-        os.environ["CONTEST_ARTIFACT_PATH"] = str(directory / "checkpoint.npz")
+        checkpoint = directory / "checkpoint.npz"  # 当前平台挂载的只读产物。
+        os.environ["CONTEST_ARTIFACT_PATH"] = str(checkpoint)
         try:
             context = {"dataset_key": self.task_id, "artifact_id": artifact_id}
-            first = Sample(config["task"], rows[0]["inputs"], context)
-            normalize_output(config["task"], contest_submission.predict(first, directory))
-            raw = predict_rows(self.task_id, directory / "checkpoint.npz", rows)
-            outputs = [normalize_output(config["task"], item["outputs"]) for item in raw]
+            model = load_model(self.task_id, str(checkpoint))
+            if self.task_id == "B" and model.meta.get("temporal_window_length"):
+                reset_online_prediction_state()  # 时间模型的每次测量对应一个新预测进程。
+                outputs = []
+                for row in rows:
+                    sample = Sample(config["task"], row["inputs"], context)
+                    result = contest_submission.predict(sample, directory)
+                    outputs.append(normalize_output(config["task"], result))
+            else:
+                first = Sample(config["task"], rows[0]["inputs"], context)
+                normalize_output(config["task"], contest_submission.predict(first, directory))
+                raw = predict_rows(self.task_id, checkpoint, rows)
+                outputs = [normalize_output(config["task"], item["outputs"]) for item in raw]
             measured = _score(self.task_id, rows, outputs, config["classes"])
             self._score_cache[cache_key] = measured
             return measured
@@ -349,7 +373,10 @@ class SimulatedPlatform:
         if self.model_action == "PyTRiO":
             return self._pytrio_response(frame, start)
         user = next(item["content"] for item in reversed(messages) if item["role"] == "user")
-        if "本轮工业数据处理失败" in user:
+        if '"fixed_training_plan"' in user:
+            content = json.dumps({"action": "Train", "reason": "确认首轮固定方案启动 CNN"},
+                                 ensure_ascii=False)
+        elif "本轮工业数据处理失败" in user:
             content = "已收到"
         elif self.model_action == "InvalidPlan":
             content = "不是有效的方案 JSON"
@@ -365,6 +392,13 @@ class SimulatedPlatform:
                                      ensure_ascii=False)
             elif "base_training" not in context:
                 content = json.dumps({"action": "NoTrain", "reason": "模拟模型按校验反馈停止尝试"},
+                                     ensure_ascii=False)
+            elif self.model_action == "Replay":
+                # 只回放本轮首个方案；候选反馈后的再次尝试统一停止，以固定试验次数。
+                plan = (None if context.get("previous_trial") else
+                        self.replay_plans.get(context["round"]))
+                content = json.dumps(plan or {"action": "NoTrain",
+                                              "reason": "4B 原方案本轮未训练或首轮尝试已完成"},
                                      ensure_ascii=False)
             else:
                 config = context["base_training"]

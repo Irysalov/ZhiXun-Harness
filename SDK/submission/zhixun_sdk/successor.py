@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import sys
 
 from .experiment_tracking import record_round
+from .strategy import PLAN_VERSION
 from .system_state import save_state
 
 
@@ -54,9 +56,11 @@ def settle_round(rnd, state: dict, work_dir: Path, decision: RoundDecision,
     state.setdefault("experiment_records", []).append(tracking_receipt)
     state["experiment_records"] = state["experiment_records"][-10:]
     if tracking_receipt.get("status") != "recorded":
-        print(f"第 {rnd.round_index} 轮 SwanLab 离线记录失败："
+        print(f"第 {rnd.round_index} 轮 SwanLab 记录失败："
               f"{tracking_receipt.get('error_type', 'UnknownError')}",
               file=sys.stderr)
+    elif os.environ.get("SWANLAB_API_KEY") and tracking_receipt.get("mode") == "offline":
+        print(f"第 {rnd.round_index} 轮 SwanLab 在线同步未成功，已保存离线记录", file=sys.stderr)
     save_state(rnd, state, work_dir)
     finish_round(rnd, decision.selected_artifact_id, decision.plan, decision.reason, history)
 
@@ -65,7 +69,7 @@ def finish_round(rnd, selected_artifact_id: str, plan: dict | None,
                  reason: str, history: list[dict]) -> None:
     """向 SDK 提交最终选择，仅引用本轮真实取得的模型调用和历史 ID。"""
     configuration = ({key: value for key, value in plan.items() if key != "reason"}
-                     if plan else {"action": "NoTrain", "version": "sdk-plan-v1"})
+                     if plan else {"action": "NoTrain", "version": PLAN_VERSION})
     rnd.finish(selected_artifact_id=selected_artifact_id,
                hypothesis="依据本轮可见数据判断是否续训工业模型",
                change_summary="从平台父检查点续训候选并比较，或保留父模型",

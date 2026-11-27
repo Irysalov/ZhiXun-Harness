@@ -229,6 +229,7 @@ def _run(task: str, experiment: str, schedule: str, mode: str, baseline_train_ro
          validation: list[dict], arrivals: list[list[dict]], outer: list[dict],
          *, caps: dict[str, int] | None = None, mask_stable: bool = False,
          model_action: str = "Scheduled", model_id: str | None = None,
+         plan_replay: Path | None = None,
          score_fold: int = 0, score_seed: int = 20261123,
          score_split: str = "eleven-fold", score_group: str | None = None,
          run_started: float | None = None, resume: bool = False) -> dict:
@@ -272,7 +273,7 @@ def _run(task: str, experiment: str, schedule: str, mode: str, baseline_train_ro
                                  root / "platform", model_action=model_action,
                                  score_rows=outer if score_split == "eleven-fold" else None,
                                  train_rounds=train_rounds, model_id=model_id,
-                                 resume=resume)
+                                 resume=resume, plan_replay=plan_replay)
     try:
         optimization_started = time.perf_counter()  # 十轮优化含更新前预测、模型调用、试训与 gate。
         records = []
@@ -323,6 +324,24 @@ def _run(task: str, experiment: str, schedule: str, mode: str, baseline_train_ro
         # 这些摘要锁定共同数据和每轮到达顺序；平台评分组只作本地开发评分。
         protocol = {"task": task, "rounds": 10, "schedule": schedule, "split_mode": mode,
                     "model_action": model_action, "model_name": platform.model_name,
+                    "cnn_mode": os.environ.get(f"ZHIXUN_{task}_CNN_MODE"),
+                    "cnn_ablation": (os.environ.get("ZHIXUN_B_CNN_ABLATION", "baseline")
+                                     if task == "B" else None),
+                    "single_architecture": (os.environ.get(f"ZHIXUN_{task}_SINGLE_ARCHITECTURE",
+                                                          "3x8-mean-12") if task in ("B", "C") else None),
+                    "c_input_preprocessing": (os.environ.get("ZHIXUN_C_INPUT_PREPROCESSING", "none")
+                                              if task == "C" else None),
+                    "c_fpt_label_mode": (os.environ.get("ZHIXUN_C_FPT_LABEL_MODE", "none")
+                                         if task == "C" else None),
+                    "c_continuity_policy": (os.environ.get("ZHIXUN_C_CONTINUITY_POLICY", "strict")
+                                            if task == "C" else None),
+                    "cnn_window_length": os.environ.get(f"ZHIXUN_{task}_SEQUENCE_LENGTH"),
+                    "cnn_initialization": (os.environ.get(f"ZHIXUN_{task}_CNN_INITIALIZATION", "parent")
+                                           if task in ("B", "C") else None),
+                    "fixed_normalization_blend": (os.environ.get(f"ZHIXUN_{task}_FIXED_NORMALIZATION_BLEND")
+                                                  if task in ("B", "C") else None),
+                    "b_epoch_limit": os.environ.get("ZHIXUN_B_MAX_EPOCHS") if task == "B" else None,
+                    "training_trigger_policy": os.environ.get("ZHIXUN_TRAIN_TRIGGER_POLICY", "model"),
                     "score_split": score_split, "score_group": score_group,
                     "score_role": "development", "seed": 42,
                     "source_manifest": "platform/source_manifest.json",
@@ -377,10 +396,12 @@ def main() -> None:
     parser.add_argument("--task", choices=("A", "B", "C", "all"), default="all")
     parser.add_argument("--schedule", choices=("uniform", "bursty", "skewed"),
                         help="benchmark 默认均匀下发；robust 默认复测集中和来源偏斜")
-    parser.add_argument("--model-action", choices=("Rule", "Scheduled", "PyTRiO"), default="Rule",
+    parser.add_argument("--model-action", choices=("Rule", "Scheduled", "PyTRiO", "Replay"), default="Rule",
                         help="benchmark 使用固定规则、预定训练轮次或真实模型；其余旧实验仍用预定轮次")
     parser.add_argument("--model-id", choices=("Qwen/Qwen3.5-4B", "Qwen/Qwen3.8-27B"),
                         help="benchmark 的 PyTRiO 模型 ID")
+    parser.add_argument("--plan-replay", type=Path,
+                        help="benchmark 固定方案对照：只包含此前 4B 训练参数的 JSON 文件")
     parser.add_argument("--score-split", choices=("eleven-fold", "task-grouped"),
                         default="eleven-fold", help="本地封存口径；整组模式 A 留来源、B 留轴承、C 留整机")
     parser.add_argument("--score-fold", type=int, choices=range(11),
@@ -396,6 +417,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.model_id and (args.experiment != "benchmark" or args.model_action != "PyTRiO"):
         parser.error("--model-id 只用于 benchmark 的 PyTRiO 模式")
+    if (args.model_action == "Replay") != (args.plan_replay is not None):
+        parser.error("Replay 模式必须且只能同时提供 --plan-replay")
     if args.schedule == "uniform" and args.experiment == "robust":
         parser.error("robust 只比较集中或偏斜下发")
     if args.score_fold is not None and args.experiment != "benchmark":
@@ -436,6 +459,7 @@ def main() -> None:
                            arrival_batches(task, available, schedule))
                 _run(task, experiment, schedule, args.split_mode, baseline_train_rows, validation,
                      batches, outer, model_action=args.model_action, model_id=args.model_id,
+                     plan_replay=args.plan_replay,
                      score_fold=selected_fold, score_seed=args.score_seed,
                      score_split=args.score_split, score_group=score_group,
                      run_started=task_started, resume=args.resume)

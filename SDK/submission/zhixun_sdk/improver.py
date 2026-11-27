@@ -8,7 +8,9 @@ import math
 import os
 
 from .strategy import (OPTIMIZERS, PLAN_VERSION, POOL_MODES, REGULARIZATIONS,
-                       STRATEGY_VERSION, SYSTEM_INSTRUCTIONS, build_context)
+                       STRATEGY_VERSION, SYSTEM_INSTRUCTIONS, build_context,
+                       fixed_normalization_blend,
+                       training_epoch_limit)
 from .system_state import digest
 
 
@@ -76,13 +78,17 @@ def validate_plan(proposed_plan: dict, round_evidence: dict, task_config: dict) 
         raise ValueError("当前没有可训练新行或可评估的 gate 行")
     epochs = proposed_plan.get("epochs")
     batch_size = proposed_plan.get("batch_size")
-    if type(epochs) is not int or not 1 <= epochs <= 10000:
-        raise ValueError("epochs 必须是训练器支持的 1..10000 整数")
+    epoch_limit = training_epoch_limit(task_config.get("profile"))  # C 默认、B 实验开关的有效上限。
+    if type(epochs) is not int or epochs < 1 or (epoch_limit is None and epochs > 10000):
+        raise ValueError("epochs 必须是正整数；未启用单候选上限时训练器最多支持 10000")
     if type(batch_size) is not int or not 1 <= batch_size <= 65536:
         raise ValueError("batch_size 必须是训练器支持的 1..65536 整数")
-    result.update(epochs=epochs, batch_size=batch_size,
+    effective_epochs = min(epochs, epoch_limit) if epoch_limit is not None else epochs
+    result.update(epochs=effective_epochs, batch_size=batch_size,
                   learning_rate=_number(proposed_plan.get("learning_rate"), "learning_rate", 0, 1),
                   pool_mode=proposed_plan.get("pool_mode"))
+    if effective_epochs != epochs:
+        result["requested_epochs"] = epochs  # 审阅记录同时保留模型原请求和真正执行的轮数。
     if result["pool_mode"] not in POOL_MODES:
         raise ValueError(f"pool_mode 只能是 {POOL_MODES}")
     result["new_data_fraction"] = _number(
@@ -111,9 +117,13 @@ def validate_plan(proposed_plan: dict, round_evidence: dict, task_config: dict) 
         0, 10, include_zero=True)
     if result["regularization"] == "none" and result["regularization_strength"]:
         raise ValueError("regularization=none 时 regularization_strength 必须为 0")
-    result["normalization_blend"] = _number(
+    requested_blend = _number(
         proposed_plan.get("normalization_blend", 0), "normalization_blend",
         0, 1, include_zero=True)
+    fixed_blend = fixed_normalization_blend(task_config.get("profile"))
+    result["normalization_blend"] = requested_blend if fixed_blend is None else fixed_blend
+    if fixed_blend is not None and requested_blend != fixed_blend:
+        result["requested_normalization_blend"] = requested_blend  # 审阅时可区分提议与实际执行。
     return result
 
 

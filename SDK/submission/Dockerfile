@@ -8,7 +8,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     BASELINE_CPU_THREADS=1 \
     OPENBLAS_NUM_THREADS=1 \
     OMP_NUM_THREADS=1 \
-    MKL_NUM_THREADS=1
+    MKL_NUM_THREADS=1 \
+    ZHIXUN_RELEASE_PROFILE=1 \
+    ZHIXUN_C_TRAIN_POLICY=baseline-only
+
+# B 只启用十点因果输入、随机初始化的 32 通道单层 CNN。
+# C 的训练尝试默认限制为单次 1 epoch，并继续沿用平台父模型。
+ENV ZHIXUN_B_SEQUENCE_LENGTH=10 \
+    ZHIXUN_B_CNN_MODE=single \
+    ZHIXUN_B_CNN_INITIALIZATION=fresh \
+    ZHIXUN_B_SINGLE_ARCHITECTURE=3x32-mean-12 \
+    ZHIXUN_B_FIXED_NORMALIZATION_BLEND=1 \
+    ZHIXUN_B_MAX_EPOCHS=500
 
 COPY bundle/wheels/ /tmp/wheels/
 RUN echo "666dbfb6ec68962c033a450943ded891bed2d54e6755e35e5835d63f4f6931d5  /tmp/wheels/numpy-1.26.4-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl" | sha256sum -c - \
@@ -29,7 +40,10 @@ RUN python -m pip install --no-index --no-deps --no-build-isolation --no-cache-d
 COPY SDK/submission/industrial_models/ /app/industrial_models/
 COPY SDK/submission/harness.py SDK/submission/contest_submission.py /app/
 COPY SDK/submission/zhixun_sdk/ /app/zhixun_sdk/
-
 WORKDIR /app
 USER 65534:65534
+RUN python3 /app/harness.py describe
+RUN python3 -c "from contest_submission import predict; from zhixun_sdk.industrial import predict_one, predict_rows, original_modules; assert all(map(callable, (predict, predict_one, predict_rows))); [original_modules(task) for task in ('A', 'B', 'C')]"
+RUN python3 -c "from pathlib import Path; excluded=('zhixun_sdk/c_lstm.py', 'zhixun_sdk/bearing_paper_first.py', 'industrial_models/cpu-b-rul-20261110-v1/baselines/history.py', 'industrial_models/cpu-c-guide-20261110-v1/baselines/fpt_labels.py'); assert all(not Path('/app', name).exists() for name in excluded), excluded"
+
 ENTRYPOINT ["python3", "/app/harness.py"]

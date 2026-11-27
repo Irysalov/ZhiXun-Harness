@@ -16,6 +16,24 @@ from .industrial import FeatureCache, original_modules
 
 PERFORMANCE_HISTORY_MODES = ("recent", "all")
 DEFAULT_PERFORMANCE_HISTORY_MAX_BATCHES = 3
+TRAIN_TRIGGER_POLICIES = ("model", "performance-drift")
+
+
+def training_permission(round_evidence: dict, policy: str) -> dict:
+    """判断程序是否允许执行模型提出的训练方案。
+
+    model 保留模型自主决定；performance-drift 要求本轮监测 RMSE/F1
+    相对当前父模型上线后的历史监测池达到现有 drift 阈值。
+    无可比历史时先积累批次，不读取 gate 或封存评分。
+    """
+    if policy not in TRAIN_TRIGGER_POLICIES:
+        raise ValueError(f"训练触发策略只能是 {TRAIN_TRIGGER_POLICIES}")
+    supervised_level = round_evidence["supervised"]["level"]  # 本轮监督性能的现有分级。
+    allowed = policy == "model" or supervised_level == "drift"  # 硬门槛只限制 Train，不强迫模型训练。
+    return {"policy": policy, "allowed": allowed,
+            "supervised_level": supervised_level,
+            "reference_rows": round_evidence["reference_rows"],
+            "current_rows": round_evidence["new_rows"]}
 
 
 def performance_history_settings() -> tuple[str, int]:

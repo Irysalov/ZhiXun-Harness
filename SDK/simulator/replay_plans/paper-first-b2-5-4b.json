@@ -1,0 +1,40 @@
+{
+  "task": "B",
+  "model_name": "Qwen/Qwen3.5-4B",
+  "source": "cnn-paper-first-ablation-20261126/baseline",
+  "description": "基础组真实 4B 第 2、3 轮首个有效训练方案；文件不含 gate 行或封存评分。",
+  "plans": {
+    "2": {
+      "action": "Train",
+      "reason": "固定回放基础组 4B 第 2 轮方案，比较各消融项的工业模型效果。",
+      "epochs": 200,
+      "learning_rate": 0.001,
+      "batch_size": 64,
+      "optimizer": "AdamW",
+      "weight_decay": 0.01,
+      "regularization": "none",
+      "regularization_strength": 0.0,
+      "normalization_blend": 1.0,
+      "pool_mode": "all-untrained",
+      "new_data_fraction": 1.0,
+      "old_new_ratio": null,
+      "version": "sdk-plan-v3"
+    },
+    "3": {
+      "action": "Train",
+      "reason": "固定回放基础组 4B 第 3 轮方案，比较各消融项的工业模型效果。",
+      "epochs": 100,
+      "learning_rate": 0.01,
+      "batch_size": 64,
+      "optimizer": "AdamW",
+      "weight_decay": 0.01,
+      "regularization": "none",
+      "regularization_strength": 0.0,
+      "normalization_blend": 1.0,
+      "pool_mode": "all-untrained",
+      "new_data_fraction": 1.0,
+      "old_new_ratio": null,
+      "version": "sdk-plan-v3"
+    }
+  }
+}

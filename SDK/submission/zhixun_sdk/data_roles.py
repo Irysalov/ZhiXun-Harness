@@ -15,8 +15,9 @@ from .platform_data import PublicData, split_validation
 MODES = ("fixed-validation", "stable-three-way", "structure-aware")
 DEFAULT_MODE = MODES[1]
 _A_ID = re.compile(r"^gas_b(\d+)_")
-_B_ID = re.compile(r"^xjtu_(Bearing\d+_\d+)_s(\d+)$")
+BEARING_SNAPSHOT_ID = re.compile(r"^xjtu_(Bearing\d+_\d+)_s(\d+)$")
 _C_ID = re.compile(r"^(fd\d+)_train_u(\d+)_c(\d+)$")
+ENGINE_CYCLE_ID = _C_ID  # C 的公开样本 ID：子集、发动机编号、当前循环。
 
 
 @dataclass(frozen=True)
@@ -53,8 +54,10 @@ def assign_stable_roles(rows: list[dict], train_fraction: float = .70) -> dict[s
             for index, row in enumerate(ranked)}
 
 
-def assign_structured_roles(task_id: str, rows: list[dict]) -> dict[str, str] | None:
-    """A 按来源/类别分层，B 按轴承时块留间隔，C 按整台发动机分组。"""
+def assign_structured_roles(task_id: str, rows: list[dict], *,
+                            prior_engine_roles: dict[str, str] | None = None,
+                            train_fraction: float = .70) -> dict[str, str] | None:
+    """A 按来源/类别分层，B 按轴承时块留间隔，C 按整机并兼顾各 FD 留出。"""
     role_by_id = {}  # 样本 ID 到训练、selection、gate 或 unused 角色的映射。
     if task_id == "A":
         source_class_groups = defaultdict(list)
@@ -68,7 +71,7 @@ def assign_structured_roles(task_id: str, rows: list[dict]) -> dict[str, str] | 
         return role_by_id
     if task_id == "B":
         for row in rows:
-            match = _B_ID.fullmatch(row["id"])
+            match = BEARING_SNAPSHOT_ID.fullmatch(row["id"])
             if match is None:
                 return None
             # 固定的二十快照周期可跨批次复现，角色交界处留一快照间隔。
@@ -82,22 +85,34 @@ def assign_structured_roles(task_id: str, rows: list[dict]) -> dict[str, str] | 
         if match is None:
             return None
         engine_rows[(match.group(1), match.group(2))].append(row["id"])
-    engines_by_subset = defaultdict(list)
+    engines_by_subset = defaultdict(list)  # FD 子集到本轮首次到达的完整发动机。
     for engine_key in engine_rows:
         engines_by_subset[engine_key[0]].append(engine_key)
-    # 先按 FD 工况交错排列，再按整机分配；小批次也尽量包含三种用途。
-    ranked_engines = {subset: sorted(keys, key=lambda key: _id_hash(": ".join(key)))
-                      for subset, keys in engines_by_subset.items()}
-    ordered_engines = []
-    while any(ranked_engines.values()):
-        for subset in sorted(ranked_engines):
-            if ranked_engines[subset]:
-                ordered_engines.append(ranked_engines[subset].pop(0))
-    engine_count = len(ordered_engines)
-    train_end = max(1, round(engine_count * .70)) if engine_count >= 4 else engine_count
-    for index, engine_key in enumerate(ordered_engines):
-        role = "train" if index < train_end else "gate"
-        role_by_id.update({sample_id: role for sample_id in engine_rows[engine_key]})
+    remaining = {subset: sorted(keys, key=lambda key: _id_hash(": ".join(key)))
+                 for subset, keys in engines_by_subset.items()}  # 稳定排序便于复现。
+    prior_count = defaultdict(int)  # 此前各 FD 已分配角色的发动机数。
+    prior_gate_count = defaultdict(int)  # 此前各 FD 已分给 gate 的发动机数。
+    for device, role in (prior_engine_roles or {}).items():
+        subset = device.split(":", 1)[0]
+        prior_count[subset] += 1
+        if role == "gate":
+            prior_gate_count[subset] += 1
+    new_count = {subset: len(keys) for subset, keys in remaining.items()}
+    engine_count = len(engine_rows)
+    gate_count = min(engine_count - 1, max(1, round(engine_count * (1 - train_fraction)))) if engine_count >= 2 else 0
+    gate_engines = set()  # 本轮被完整留出的发动机，训练和 gate 不共享循环。
+    selected_by_subset = defaultdict(int)
+    for _ in range(gate_count):
+        # 优先补足累计留出比例低的 FD，而不是总把较大的 FD 放到排序末尾。
+        subset = max((name for name, keys in remaining.items() if keys),
+                     key=lambda name: ((prior_count[name] + new_count[name]) *
+                                       (1 - train_fraction) - prior_gate_count[name] -
+                                       selected_by_subset[name], name))
+        gate_engines.add(remaining[subset].pop(0))
+        selected_by_subset[subset] += 1
+    for engine_key, sample_ids in engine_rows.items():
+        role = "gate" if engine_key in gate_engines else "train"
+        role_by_id.update({sample_id: role for sample_id in sample_ids})
     return role_by_id
 
 
@@ -144,7 +159,9 @@ def split_round(task_id: str, round_index: int, state: dict,
             new_engine_rows = [row for row in eligible_arrivals
                                if _engine_id(row["id"]) is not None and row["id"] not in known_roles]
             unrecognized_rows = [row for row in eligible_arrivals if _engine_id(row["id"]) is None]
-            assigned_roles = assign_structured_roles(task_id, new_engine_rows) or {}
+            assigned_roles = assign_structured_roles(
+                task_id, new_engine_rows, prior_engine_roles=remembered_engine_roles,
+                train_fraction=train_fraction) or {}
             assigned_roles.update(assign_stable_roles(unrecognized_rows, train_fraction))
             assigned_roles.update(known_roles)
             for row in new_engine_rows:

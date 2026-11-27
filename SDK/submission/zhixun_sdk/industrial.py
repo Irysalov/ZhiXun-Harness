@@ -17,6 +17,7 @@ PACKAGE_NAMES = {
     "C": "cpu-c-guide-20261110-v1",
 }
 MODEL_ROOT = Path(__file__).resolve().parents[1] / "industrial_models"
+_ONLINE_PREDICTION = None  # 预测进程当前产物的模型与匿名历史；只驻留内存。
 
 
 def package_root(task_id: str) -> Path:
@@ -48,6 +49,13 @@ def original_modules(task_id: str):
     return model, data
 
 
+@lru_cache(maxsize=1)
+def bearing_history_module():
+    """单独装载 B 的可选因果历史模块，不改变 A/C 的工业模型入口。"""
+    path = package_root("B") / "baselines" / "history.py"
+    return _load_source("zhixun_original_B_history", path)
+
+
 def profile(task_id: str, task_contract: dict) -> dict:
     """核对 SDK 任务合同与原包配置，禁止把 B/C 都当作同一个回归模型。"""
     config = json.loads((package_root(task_id) / "baselines" / "configs" /
@@ -77,8 +85,18 @@ def verify_parent_code(rnd, task_id: str) -> Path:
 @lru_cache(maxsize=8)
 def load_model(task_id: str, checkpoint: str):
     """只读加载检查点并检查 profile；缓存供 SDK 单样本预测循环复用。"""
-    model_module, _ = original_modules(task_id)
-    model = model_module.Model.load(checkpoint)
+    if task_id == "C":
+        with np.load(checkpoint, allow_pickle=False) as source:
+            is_lstm = "lstm_metadata" in source.files
+        if is_lstm:
+            from .c_lstm import LSTMModel
+            model = LSTMModel.load(Path(checkpoint))
+        else:
+            model_module, _ = original_modules(task_id)
+            model = model_module.Model.load(checkpoint)
+    else:
+        model_module, _ = original_modules(task_id)
+        model = model_module.Model.load(checkpoint)
     if model.meta.get("profile") != task_id:
         raise ValueError("预测检查点与数据集代号不符")
     return model
@@ -117,13 +135,33 @@ class FeatureCache:
 
 def predict_rows(task_id: str, checkpoint: Path, rows: list[dict],
                  feature_cache: FeatureCache | None = None) -> list[dict]:
-    """批量预测可见行；复用本轮特征，只把 inputs 送入原模型。"""
+    """按给定行顺序预测；B/C 时间候选与正式入口使用相同匿名续接规则。"""
     model = load_model(task_id, str(checkpoint))
     cache = feature_cache if feature_cache is not None else FeatureCache(model.meta["paths"])
     features = [cache.values(task_id, row) for row in rows]
     if not features:
         return []
-    raw = model.predict(np.asarray(features, dtype=np.float64))
+    values = np.asarray(features, dtype=np.float64)
+    if task_id == "B" and model.meta.get("history_support", {}).get("mode") in (
+            "long-history", "trajectory-similarity"):
+        _, data_module = original_modules("B")
+        predictor = bearing_history_module().HistoryPredictor(model, data_module.OnlineWindows)
+        raw = np.asarray([predictor.predict(value) for value in values])
+    elif task_id in ("B", "C") and model.meta.get("temporal_window_length"):
+        _, data_module = original_modules(task_id)
+        if task_id == "C":
+            stream = data_module.model_input_stream(model)
+            raw = np.asarray([
+                model.predict(current[None, :], window[None, :, :])[0]
+                for current, window in (data_module.prepare_model_input(model, stream.push(value))
+                                        for value in values)])
+        else:
+            stream = data_module.OnlineWindows(model.meta["temporal_window_length"], model.scale,
+                                               model.meta["continuity_threshold"])
+            raw = np.asarray([model.predict(value[None, :], stream.push(value)[None, :, :])[0]
+                              for value in values])
+    else:
+        raw = model.predict(values)
     if task_id == "A":
         return [{"outputs": [{"label": label, "score": float(score)}
                              for label, score in zip(model.meta["classes"], result)]}
@@ -133,6 +171,7 @@ def predict_rows(task_id: str, checkpoint: Path, rows: list[dict],
 
 def predict_one(sample, model_dir: Path):
     """SDK 每读一行就调用一次；检查点只能来自本次挂载的 /model 产物。"""
+    global _ONLINE_PREDICTION
     root = Path(model_dir).resolve()
     artifact = Path(os.environ.get("CONTEST_ARTIFACT_PATH", root / "checkpoint.npz")).resolve()
     if not artifact.is_relative_to(root) or not artifact.is_file():
@@ -140,5 +179,39 @@ def predict_one(sample, model_dir: Path):
     task_id = sample.dataset_key or os.environ.get("CONTEST_DATASET_KEY")
     if task_id not in PACKAGE_NAMES:
         raise ValueError("预测上下文没有 A/B/C 数据集身份")
+    if task_id in ("B", "C"):
+        model = load_model(task_id, str(artifact))
+        if model.meta.get("temporal_window_length") or (task_id == "B" and model.meta.get("history_support")):
+            identity = (str(artifact), sample.artifact_id)
+            if _ONLINE_PREDICTION is None or _ONLINE_PREDICTION[0] != identity:
+                _, data_module = original_modules(task_id)
+                if task_id == "B" and model.meta.get("history_support", {}).get("mode") in (
+                        "long-history", "trajectory-similarity"):
+                    stream = bearing_history_module().HistoryPredictor(model, data_module.OnlineWindows)
+                elif task_id == "C":
+                    stream = data_module.model_input_stream(model)
+                else:
+                    stream = data_module.OnlineWindows(model.meta["temporal_window_length"],
+                                                       model.scale, model.meta["continuity_threshold"])
+                _ONLINE_PREDICTION = (identity, stream)
+            _, data_module = original_modules(task_id)
+            paths, values = data_module.flatten(sample.inputs)
+            if paths != model.meta["paths"]:
+                raise ValueError(f"预测行与 {task_id} 父模型特征 schema 不一致")
+            current = np.asarray(values, dtype=np.float64)
+            stream = _ONLINE_PREDICTION[1]
+            if task_id == "B" and model.meta.get("history_support", {}).get("mode") in (
+                    "long-history", "trajectory-similarity"):
+                return {"value": stream.predict(current)}
+            window = stream.push(current)
+            if task_id == "C":
+                current, window = data_module.prepare_model_input(model, window)
+            return {"value": float(model.predict(current[None, :], window[None, :, :])[0])}
     result = predict_rows(task_id, artifact, [{"inputs": sample.inputs}])[0]
     return result["outputs"]
+
+
+def reset_online_prediction_state():
+    """模拟平台开始一次独立测量时清空上一进程的匿名历史。"""
+    global _ONLINE_PREDICTION
+    _ONLINE_PREDICTION = None

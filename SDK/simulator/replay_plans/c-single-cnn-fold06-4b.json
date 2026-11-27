@@ -1,0 +1,72 @@
+{
+  "task": "C",
+  "model_name": "Qwen/Qwen3.5-4B",
+  "source": "cnn-paper-20261126/C/engine-fold-06",
+  "description": "固定回放先前 C 任务 4B 的首候选轮次、epoch 与学习率；首次随机建网所需的归一化比例统一设为 1，不含封存评分。",
+  "plans": {
+    "1": {
+      "action": "Train",
+      "reason": "固定方案比较 C 单层 CNN 的卷积通道数，第 1 轮尝试。",
+      "epochs": 100,
+      "learning_rate": 0.002,
+      "batch_size": 256,
+      "optimizer": "AdamW",
+      "weight_decay": 0.01,
+      "regularization": "l2",
+      "regularization_strength": 0.001,
+      "normalization_blend": 1.0,
+      "pool_mode": "all-untrained",
+      "new_data_fraction": 1.0,
+      "old_new_ratio": null,
+      "version": "sdk-plan-v3"
+    },
+    "3": {
+      "action": "Train",
+      "reason": "固定方案比较 C 单层 CNN 的卷积通道数，第 3 轮尝试。",
+      "epochs": 50,
+      "learning_rate": 0.0005,
+      "batch_size": 256,
+      "optimizer": "AdamW",
+      "weight_decay": 0.01,
+      "regularization": "l2",
+      "regularization_strength": 0.001,
+      "normalization_blend": 1.0,
+      "pool_mode": "all-untrained",
+      "new_data_fraction": 1.0,
+      "old_new_ratio": null,
+      "version": "sdk-plan-v3"
+    },
+    "4": {
+      "action": "Train",
+      "reason": "固定方案比较 C 单层 CNN 的卷积通道数，第 4 轮尝试。",
+      "epochs": 100,
+      "learning_rate": 0.001,
+      "batch_size": 256,
+      "optimizer": "AdamW",
+      "weight_decay": 0.01,
+      "regularization": "l2",
+      "regularization_strength": 0.001,
+      "normalization_blend": 1.0,
+      "pool_mode": "all-untrained",
+      "new_data_fraction": 1.0,
+      "old_new_ratio": null,
+      "version": "sdk-plan-v3"
+    },
+    "10": {
+      "action": "Train",
+      "reason": "固定方案比较 C 单层 CNN 的卷积通道数，第 10 轮尝试。",
+      "epochs": 50,
+      "learning_rate": 0.0005,
+      "batch_size": 128,
+      "optimizer": "AdamW",
+      "weight_decay": 0.001,
+      "regularization": "none",
+      "regularization_strength": 0.0,
+      "normalization_blend": 1.0,
+      "pool_mode": "all-untrained",
+      "new_data_fraction": 1.0,
+      "old_new_ratio": 2.0,
+      "version": "sdk-plan-v3"
+    }
+  }
+}

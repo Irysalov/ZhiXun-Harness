@@ -1,4 +1,4 @@
-"""将单轮真实训练与决策写入 SwanLab 离线实验，不参与模型选择。"""
+"""将单轮训练与决策写入 SwanLab；有运行时密钥时同步云端。"""
 
 from __future__ import annotations
 
@@ -16,10 +16,13 @@ TRACKING_TIMEOUT_SECONDS = 20
 
 
 def _redact(value):
-    """移除当前进程中的 PyTRiO 密钥，避免实验记录泄露凭据。"""
-    secret = os.environ.get("PYTRIO_API_KEY")
+    """遮蔽运行时模型及实验平台密钥，避免记录泄露凭据。"""
+    secrets = [os.environ.get(name) for name in ("PYTRIO_API_KEY", "SWANLAB_API_KEY")]
     if isinstance(value, str):
-        return value.replace(secret, "[已隐藏密钥]") if secret else value
+        for secret in secrets:
+            if secret:
+                value = value.replace(secret, "[已隐藏密钥]")
+        return value
     if isinstance(value, dict):
         return {key: _redact(item) for key, item in value.items()}
     if isinstance(value, list):
@@ -83,7 +86,7 @@ def build_round_record(rnd, work_dir: Path, decision, round_evidence: dict | Non
 
 
 def record_round(rnd, work_dir: Path, decision, round_evidence: dict | None) -> dict:
-    """写入本轮审计 JSON 并限时调用 SwanLab；返回可放入继承状态的小回执。"""
+    """写入本轮审计 JSON，按运行时密钥选择云端或离线实验并返回回执。"""
     record_path = work_dir / "round_experiment.json"
     result_path = work_dir / "swanlab_result.json"
     record_path.write_text(json.dumps(build_round_record(rnd, work_dir, decision, round_evidence),
@@ -91,11 +94,16 @@ def record_round(rnd, work_dir: Path, decision, round_evidence: dict | None) -> 
                            encoding="utf-8")
     receipt = {"round": rnd.round_index, "record_sha256":
                "sha256:" + hashlib.sha256(record_path.read_bytes()).hexdigest()}
-    tracker_env = os.environ.copy()  # Windows 默认控制台可能是 GBK，SwanLab 提示信息需用 UTF-8。
-    tracker_env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-    tracker_env.pop("PYTRIO_API_KEY", None)  # 离线记录子进程不需要模型或 SwanLab 凭据。
-    tracker_env.pop("SWANLAB_API_KEY", None)
     try:
+        mode = tracking_mode(os.environ)
+        tracker_env = os.environ.copy()  # 子进程仅在在线模式下接收 SwanLab 密钥。
+        tracker_env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
+                           ZHIXUN_SWANLAB_MODE=mode,
+                           SWANLAB_ROOT=str(work_dir / ".swanlab"),
+                           SWANLAB_DISABLE_GIT="true")
+        tracker_env.pop("PYTRIO_API_KEY", None)
+        if mode == "offline":
+            tracker_env.pop("SWANLAB_API_KEY", None)
         completed = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()),
                                     str(record_path), str(result_path)],
                                    cwd=work_dir, env=tracker_env, capture_output=True, text=True,
@@ -107,6 +115,16 @@ def record_round(rnd, work_dir: Path, decision, round_evidence: dict | None) -> 
         return {**receipt, **result}
     except (OSError, ValueError, subprocess.TimeoutExpired, RuntimeError) as error:
         return {**receipt, "status": "failed", "error_type": type(error).__name__}
+
+
+def tracking_mode(environment: dict) -> str:
+    """有运行时 SwanLab 密钥时自动在线；显式 offline 可用于本地试验。"""
+    requested = environment.get("ZHIXUN_SWANLAB_MODE", "auto").strip().lower()
+    if requested not in ("auto", "online", "offline"):
+        raise ValueError("ZHIXUN_SWANLAB_MODE 必须为 auto、online 或 offline")
+    if requested == "online" and not environment.get("SWANLAB_API_KEY"):
+        raise ValueError("在线记录需要运行时 SWANLAB_API_KEY")
+    return ("online" if environment.get("SWANLAB_API_KEY") else "offline") if requested == "auto" else requested
 
 
 def _number(value) -> float | None:
@@ -121,11 +139,12 @@ def _numeric_metrics(prefix: str, values: dict | None) -> dict[str, float]:
 
 
 def write_swanlab(record_path: Path, result_path: Path) -> None:
-    """子进程入口：一轮建一条离线实验，逐 epoch 记录训练曲线与最终结果。"""
+    """子进程入口：每轮建一条实验，逐 epoch 记录训练曲线与最终决定。"""
     import swanlab
 
     record = json.loads(record_path.read_text(encoding="utf-8"))
     project = os.environ.get("ZHIXUN_SWANLAB_PROJECT", PROJECT_NAME)
+    mode = tracking_mode(os.environ)  # 子进程与父进程使用相同的在线/离线选择。
     logdir = record_path.parent / "swanlog"
     report = record["training"]["report"] or {}  # NoTrain 轮没有训练报告。
     report_fields = ("seed", "train_rows", "validation_rows", "initial_steps", "final_steps",
@@ -144,10 +163,11 @@ def write_swanlab(record_path: Path, result_path: Path) -> None:
               "train_sha256": report.get("train_sha256"),
               "gate_sha256": report.get("validation_sha256"),
               "checkpoint_sha256": report.get("checkpoint_sha256")}
-    swanlab.init(project=project, mode="offline", logdir=str(logdir),
-                 group=str(record["run_id"] or "local"),
-                 experiment_name=f"{record['task']}-round-{record['round']:02d}",
-                 config=config)
+    run = swanlab.init(project=project, mode=mode, log_dir=str(logdir),
+                       on_online_error="offline", public=True,
+                       group=str(record["run_id"] or "local"),
+                       experiment_name=f"{record['task']}-round-{record['round']:02d}",
+                       config=config)
     try:
         logged_steps = 0  # 多候选逐次记录，step 不在每次尝试后重置。
         for trial in record["training_trials"]:
@@ -175,7 +195,9 @@ def write_swanlab(record_path: Path, result_path: Path) -> None:
     finally:
         swanlab.finish()
     run_dirs = sorted(logdir.glob("run-*"))
-    result_path.write_text(json.dumps({"status": "recorded", "project": project,
+    result_path.write_text(json.dumps({"status": "recorded", "mode": run.mode,
+                                       "project": project,
+                                       "experiment_url": run.url if run.mode == "online" else None,
                                        "log_dir": (run_dirs[-1] if run_dirs else logdir)
                                        .relative_to(record_path.parent).as_posix()},
                                       ensure_ascii=False) + "\n", encoding="utf-8")

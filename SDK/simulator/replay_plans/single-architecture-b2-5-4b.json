@@ -1,0 +1,56 @@
+{
+  "task": "B",
+  "model_name": "Qwen/Qwen3.5-4B",
+  "source": "cnn-followup-20261126/single-8-channel",
+  "description": "真实 4B 在原 8 通道单层 CNN 实验中第 2、5、6 轮的首个训练方案；不含封存集信息。",
+  "plans": {
+    "2": {
+      "action": "Train",
+      "reason": "固定回放原 8 通道实验第 2 轮方案，比较 CNN 结构。",
+      "epochs": 200,
+      "learning_rate": 0.001,
+      "batch_size": 64,
+      "optimizer": "AdamW",
+      "weight_decay": 0.01,
+      "regularization": "l2",
+      "regularization_strength": 0.001,
+      "normalization_blend": 1.0,
+      "pool_mode": "all-untrained",
+      "new_data_fraction": 1.0,
+      "old_new_ratio": null,
+      "version": "sdk-plan-v3"
+    },
+    "5": {
+      "action": "Train",
+      "reason": "固定回放原 8 通道实验第 5 轮方案，比较 CNN 结构。",
+      "epochs": 300,
+      "learning_rate": 0.0005,
+      "batch_size": 64,
+      "optimizer": "AdamW",
+      "weight_decay": 0.01,
+      "regularization": "l2",
+      "regularization_strength": 0.001,
+      "normalization_blend": 1.0,
+      "pool_mode": "all-untrained",
+      "new_data_fraction": 1.0,
+      "old_new_ratio": null,
+      "version": "sdk-plan-v3"
+    },
+    "6": {
+      "action": "Train",
+      "reason": "固定回放原 8 通道实验第 6 轮方案，比较 CNN 结构。",
+      "epochs": 400,
+      "learning_rate": 0.0003,
+      "batch_size": 64,
+      "optimizer": "AdamW",
+      "weight_decay": 0.01,
+      "regularization": "l2",
+      "regularization_strength": 0.001,
+      "normalization_blend": 1.0,
+      "pool_mode": "all-untrained",
+      "new_data_fraction": 1.0,
+      "old_new_ratio": null,
+      "version": "sdk-plan-v3"
+    }
+  }
+}

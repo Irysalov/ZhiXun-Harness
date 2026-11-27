@@ -22,19 +22,37 @@ def make_event(rnd, parent_sha: str, round_evidence: dict | None,
 
 
 def model_experience(events: list[dict]) -> list[dict]:
-    """只向下一轮提供最近三条紧凑摘要；完整 gate 明细仍保留在审计区。"""
+    """向下一轮提供最近三轮的方案和实际执行结果，不混淆提议与训练。"""
     allowed_fields = ("round", "new_rows", "supervised_level", "ks_alarm", "plan",
                       "decision", "evaluation_gain", "selection_gain", "analysis")
     summaries = []
     for event in events[-3:]:
         summary = {key: event[key] for key in allowed_fields if key in event}
+        attempts = event.get("trial_results") or []  # 已获准的训练方案；重复方案也留痕但不执行训练。
+        completed = sum("candidate_artifact_id" in trial for trial in attempts)  # 已生成并提交的候选数。
+        duplicates = sum(trial.get("status") == "duplicate_candidate" for trial in attempts)
+        permission = event.get("training_permission") or {}  # 本轮可选程序门槛的实际判断。
+        blocked = (permission.get("allowed") is False and
+                   (event.get("plan") or {}).get("action") == "Train")
+        status = ("blocked_by_program" if blocked else
+                  "candidate_accepted" if event.get("decision") == "CandidateAccepted" else
+                  "candidate_rejected" if completed else
+                  "duplicate_candidate" if duplicates else
+                  "attempt_failed" if attempts else "not_executed")
+        summary["execution"] = {"status": status, "attempts": len(attempts),
+                                "completed_candidates": completed,
+                                "skipped_duplicates": duplicates,
+                                "model_promoted": event.get("decision") == "CandidateAccepted"}
         summary["trial_results"] = []
-        for trial in event.get("trial_results", []):
+        for trial in attempts:
             local = trial.get("evaluation") or {}
             summary["trial_results"].append({
                 "attempt": trial.get("attempt"), "plan": trial.get("plan"),
-                "accepted": trial.get("accepted"), "status": trial.get("status"),
+                "accepted": trial.get("accepted"),
+                "acceptance_rule": trial.get("acceptance_rule", "standard_gate"),
+                "gate_accepted": local.get("accepted"), "status": trial.get("status"),
                 "error_type": trial.get("error_type"), "pool": trial.get("pool"),
+                "duplicate_of": trial.get("duplicate_of"),
                 "gate_summary": {key: local.get(key) for key in
                                  ("metric", "parent", "candidate", "gain", "accuracy_gain",
                                   "forgotten_classes", "reason")}})
@@ -52,8 +70,15 @@ def evaluation_gain(task_id: str, training_report: dict) -> float:
 
 def _diagnostic_facts(event: dict, round_evidence: dict | None) -> tuple[list[str], dict]:
     """从真实指标生成不可由模型改写的观察，以及可选择的待验证问题线索。"""
-    observations = [f"第 {event['round']} 轮尝试 {len(event['trial_results'])} 个候选，最终决定 {event['decision']}。"]
+    completed = sum("candidate_artifact_id" in trial for trial in event["trial_results"])
+    duplicates = sum(trial.get("status") == "duplicate_candidate" for trial in event["trial_results"])
+    observations = [f"第 {event['round']} 轮提出 {len(event['trial_results'])} 个训练方案，"
+                    f"实际完成 {completed} 个候选、跳过 {duplicates} 个重复方案；"
+                    f"最终决定 {event['decision']}。"]
     options = {}  # 代码到证据、解释的映射；模型只能选择这些有出处的线索。
+    permission = event.get("training_permission") or {}  # 实际执行时的程序训练门槛。
+    if permission.get("allowed") is False and (event.get("plan") or {}).get("action") == "Train":
+        observations.append("模型提出 Train，但程序训练门槛未通过；本轮没有执行续训，也没有更新模型权重或归一化统计量。")
     if event["supervised_level"] == "no_reference":
         options["no_comparable_history"] = {"hypothesis": "缺少同父模型可比历史，训练时机仍需后续轮验证",
                                              "evidence": "supervised_level=no_reference"}
@@ -64,7 +89,11 @@ def _diagnostic_facts(event: dict, round_evidence: dict | None) -> tuple[list[st
         metric = evaluation["metric"]
         parent = evaluation["parent"]
         candidate = evaluation["candidate"]
-        observations.append(f"第 {last['attempt']} 次候选的 gate {metric}：父模型 {parent:.4f}，候选 {candidate:.4f}；{'通过' if last['accepted'] else '未通过'}。")
+        gate_accepted = evaluation.get("accepted", last.get("accepted", False))  # 兼容旧实验缺少独立 gate 结论的记录。
+        observations.append(f"第 {last['attempt']} 次候选的 gate {metric}：父模型 {parent:.4f}，候选 {candidate:.4f}；"
+                            f"性能 gate {'通过' if gate_accepted else '未通过'}。")
+        if last.get("acceptance_rule") == "c_baseline_hold":
+            observations.append("C 保守策略只保留候选和 gate 结果，本轮父模型继续用于下一批预测。")
         if evaluation["gain"] > 0:
             options["candidate_improved"] = {"hypothesis": "本次参数组合对当前 gate 有收益，可在下一批继续检查",
                                              "evidence": f"gate.{metric}: {parent:.4f} -> {candidate:.4f}"}

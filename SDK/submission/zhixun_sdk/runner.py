@@ -14,11 +14,12 @@ from .experiment_tracking import record_round
 from .improver import request_plan
 from .industrial import load_model, predict_rows, profile, verify_parent_code
 from .monitoring import (available_monitoring_history, evidence, performance_history_settings,
-                         recent_reference_rows, select_performance_history)
+                         recent_reference_rows, select_performance_history, training_permission)
 from .platform_data import receive_public
+from .strategy import c_train_policy, round_time_budget, validate_release_configuration
 from .successor import RoundDecision, ensure_model_receipt, finish_round, settle_round
 from .system_state import digest, read_state
-from .target import prepare_candidate
+from .target import build_training_pool, candidate_fingerprint, prepare_candidate
 from .verifier import verify_candidate
 
 
@@ -71,7 +72,8 @@ def run_round(rnd) -> None:
     trial_results = []  # 本轮各候选的训练池、评估和失败原因。
     gate_records = []  # 完整门控明细，最终写入继承状态中的审计区。
     finalizing = False  # 开始提交状态后，SDK 异常不能重复提交。
-    started = time.monotonic()  # 控制三次尝试合计占用的本轮 CPU 时间。
+    started = time.monotonic()  # 控制本轮候选尝试合计占用的 CPU 时间。
+    budget_seconds = round_time_budget(rnd)["wall_seconds"]  # 缺失平台时限时使用 Harness 内部预算。
     parent_sha = rnd.parent.checkpoint_sha256
     try:
         state = read_state(rnd)
@@ -80,6 +82,10 @@ def run_round(rnd) -> None:
         parent_model = load_model(rnd.dataset_key, str(parent_checkpoint))
         if parent_model.meta["task"] != rnd.task["task"]:
             raise ValueError("父模型任务类型与 SDK 合同不符")
+        validate_release_configuration(rnd.dataset_key)
+        # C 的保守提交策略每轮只允许一次 1 epoch 试训，并保留当前父模型。
+        c_baseline_hold = rnd.dataset_key == "C" and c_train_policy() == "baseline-only"
+        max_trials = 1 if c_baseline_hold else 3
         history = rnd.history()
         split_mode = os.environ.get("ZHIXUN_SPLIT_MODE", DEFAULT_MODE)
         public_data = receive_public(rnd, state, task_config, parent_model,
@@ -108,14 +114,25 @@ def run_round(rnd) -> None:
         round_evidence.update(parent_sha256=parent_sha,
                               data_roles=round_data.role_summary,
                               monitoring_history=history_summary)
+        trigger_policy = os.environ.get("ZHIXUN_TRAIN_TRIGGER_POLICY", "model")  # 可选的程序训练门槛。
+        train_permission = training_permission(round_evidence, trigger_policy)
         summary = _state_summary(state, round_data)
+        attempted_candidates = {}  # 指纹对应最早完成训练的轮次与尝试序号。
+        for past_event in state["events"]:
+            for past_trial in past_event.get("trial_results", []):
+                fingerprint = past_trial.get("candidate_fingerprint")
+                if fingerprint and past_trial.get("status") != "duplicate_candidate":
+                    attempted_candidates.setdefault(
+                        fingerprint, {"round": past_event["round"],
+                                      "attempt": past_trial["attempt"]})
+        # 只有实际完成训练的候选进入跨轮索引；失败的训练仍可重试。
         previous_trial = None  # 首次方案不含候选反馈，失败后填入真实训练/评估结果。
         selected_artifact_id = rnd.parent.artifact_id
         selected_checkpoint_sha = parent_sha
         selected_training_ids = None
         final_reason = "本轮保留父模型"
-        for trial_index in range(1, 4):
-            remaining_seconds = rnd.wall_seconds - int(time.monotonic() - started)
+        for trial_index in range(1, max_trials + 1):
+            remaining_seconds = budget_seconds - int(time.monotonic() - started)
             if remaining_seconds < 60:
                 final_reason = "本轮剩余时间不足，保留目前已通过门控的选择"
                 break
@@ -129,31 +146,64 @@ def run_round(rnd) -> None:
             if plan["action"] == "NoTrain":
                 final_reason = f"模型决定停止尝试：{plan['reason']}"
                 break
+            if not train_permission["allowed"]:
+                plan_result.trace["training_permission"] = train_permission
+                final_reason = ("程序训练门槛未通过：本轮监测性能未达到明确退化；"
+                                "保留父模型并累积可训练数据")
+                break
+            trained_fingerprint = None  # 训练成功后才写入历史，避免把一次训练异常误判为重复候选。
             try:
+                pool_rows, pool_summary = build_training_pool(
+                    round_data.training_rows, round_data.pending_training_rows, state, plan,
+                    rnd.round_index, parent_sha, task_id=rnd.dataset_key)
+                fingerprint = candidate_fingerprint(rnd.dataset_key, parent_sha, pool_rows, plan)
+                repeated_attempt = attempted_candidates.get(fingerprint)
+                if repeated_attempt is not None:
+                    duplicate = {"attempt": trial_index, "plan": plan,
+                                 "status": "duplicate_candidate", "duplicate_of": repeated_attempt,
+                                 "candidate_fingerprint": fingerprint,
+                                 "pool": {key: value for key, value in pool_summary.items()
+                                          if key != "training_ids"},
+                                 "reason": "父检查点、实际训练池和有效训练参数均与已完成候选相同"}
+                    trial_results.append(duplicate)
+                    plan_result.trace["candidate_duplicate"] = repeated_attempt
+                    previous_trial = duplicate
+                    final_reason = f"第 {trial_index} 次方案重复已完成候选，跳过训练"
+                    continue
                 candidate = prepare_candidate(rnd, round_data, state, plan,
                                               parent_checkpoint, work_dir, parent_sha,
-                                              trial_index, remaining_seconds)
+                                              trial_index, remaining_seconds,
+                                              prepared_pool=(pool_rows, pool_summary))
+                trained_fingerprint = fingerprint
+                attempted_candidates[fingerprint] = {"round": rnd.round_index,
+                                                     "attempt": trial_index}
                 gate = verify_candidate(rnd, candidate, round_data,
                                         parent_checkpoint, task_config, plan, parent_sha,
                                         public_data.validation_rows, feature_cache)
                 candidate_id = gate.submitted_candidate["artifact_id"]
+                # C 保守模式仍评估并记录 gate，但候选不进入下一轮父模型。
+                accepted = gate.accepted and not c_baseline_hold
                 trial = {"attempt": trial_index, "plan": plan, "candidate_artifact_id": candidate_id,
+                         "candidate_fingerprint": fingerprint,
                          "pool": {key: value for key, value in candidate.pool_summary.items()
                                   if key != "training_ids"},
                          "evaluation": gate.local_result,
                          "evaluation_gain": evaluation_gain(rnd.dataset_key, candidate.training_report),
                          "group_check": gate.group_result,
-                         "accepted": gate.accepted}
+                         "accepted": accepted,
+                         "acceptance_rule": "c_baseline_hold" if c_baseline_hold else "standard_gate"}
                 trial_results.append(trial)
                 gate_records.append({**trial, "platform_measurement": gate.platform_result,
                                      "training_report_sha256": digest(candidate.training_report)})
-                if gate.accepted:
+                if accepted:
                     selected_artifact_id = candidate_id
                     selected_checkpoint_sha = candidate.training_report["checkpoint_sha256"]
                     selected_training_ids = candidate.pool_summary["training_ids"]
                     final_reason = f"第 {trial_index} 次候选通过 gate，采纳 {candidate_id}"
                     break
-                final_reason = f"第 {trial_index} 次候选未通过 gate，保留父模型"
+                final_reason = ("C 保守策略：已完成 1 epoch 试训和 gate 评估，保留父模型"
+                                if c_baseline_hold else
+                                f"第 {trial_index} 次候选未通过 gate，保留父模型")
                 previous_trial = {"attempt": trial_index, "status": "rejected",
                                   "plan": plan, "pool": trial["pool"],
                                   "evaluation": gate.local_result,
@@ -162,6 +212,8 @@ def run_round(rnd) -> None:
                 failure = {"attempt": trial_index, "plan": plan,
                            "status": "training_or_evaluation_failed",
                            "error_type": type(error).__name__, "error": str(error)[:350]}
+                if trained_fingerprint is not None:
+                    failure["candidate_fingerprint"] = trained_fingerprint
                 trial_results.append(failure)
                 previous_trial = failure
                 final_reason = f"第 {trial_index} 次候选执行失败，保留父模型"
@@ -170,6 +222,7 @@ def run_round(rnd) -> None:
                           if "evaluation_gain" in trial), None)
         event = make_event(rnd, parent_sha, round_evidence, plan, decision_name,
                            final_reason, last_gain, trial_results)
+        event["training_permission"] = train_permission  # 留下本轮实际采用的触发策略与判断。
         finalizing = True
         _finish(rnd, state, work_dir, history, round_evidence, event,
                 selected_artifact_id, selected_checkpoint_sha, selected_training_ids,
@@ -193,6 +246,6 @@ def run_round(rnd) -> None:
             try:
                 record_round(rnd, work_dir, decision, round_evidence)
             except Exception as tracking_error:
-                print(f"第 {rnd.round_index} 轮 SwanLab 离线记录失败："
+                print(f"第 {rnd.round_index} 轮 SwanLab 记录失败："
                       f"{type(tracking_error).__name__}", file=sys.stderr)
             finish_round(rnd, rnd.parent.artifact_id, plan, reason, history)
