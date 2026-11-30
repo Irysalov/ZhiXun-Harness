@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from .cnn_adaptation import DEFAULT_SINGLE_ARCHITECTURE, SINGLE_ARCHITECTURES
 from .data_roles import BEARING_SNAPSHOT_ID, ENGINE_CYCLE_ID, RoundData
@@ -170,7 +171,11 @@ def candidate_fingerprint(task_id: str, parent_sha: str, pool_rows: list[dict], 
     ``reason``、下轮划分比例及 C 被截断前的请求轮数不改变本次训练，
     因而不参与指纹；B/C 的时间模型实验设置则会改变训练结果。
     """
-    model_settings = {}  # 这些环境设置控制训练器结构或损失，不由本轮方案 JSON 传递。
+    if task_id == "C" and plan.get("model_type") == "c-l-tree":
+        return digest({"task": task_id, "parent_checkpoint": parent_sha,
+                       "ordered_training_pool": digest(pool_rows), "model_type": "c-l-tree",
+                       "boosting_rounds": plan["epochs"], "learning_rate": plan["learning_rate"]})
+    model_settings = {"model_type": plan.get("model_type", "baseline-mlp")}  # 候选类型决定是否拟合 C UKF 扩展。
     if task_id in ("B", "C"):
         sequence_length = os.environ.get(f"ZHIXUN_{task_id}_SEQUENCE_LENGTH")
         model_settings = {"sequence_length": int(sequence_length) if sequence_length else None,
@@ -189,10 +194,68 @@ def candidate_fingerprint(task_id: str, parent_sha: str, pool_rows: list[dict], 
         model_settings["input_preprocessing"] = os.environ.get("ZHIXUN_C_INPUT_PREPROCESSING", "none")
         model_settings["fpt_label_mode"] = os.environ.get("ZHIXUN_C_FPT_LABEL_MODE", "none")
         model_settings["continuity_policy"] = os.environ.get("ZHIXUN_C_CONTINUITY_POLICY", "strict")
+        model_settings["adaptation_mode"] = os.environ.get("ZHIXUN_C_ADAPTATION_MODE", "standard")
     return digest({"task": task_id, "parent_checkpoint": parent_sha,
                    "ordered_training_pool": digest(pool_rows),
                    "training_parameters": {key: plan[key] for key in TRAINING_PARAMETERS},
                    "model_settings": model_settings})
+
+
+def _train_c_tree(parent_checkpoint: Path, train_path: Path, gate_path: Path,
+                  work_dir: Path, plan: dict, round_index: int, trial_index: int,
+                  remaining_seconds: int | None) -> tuple[Path, dict]:
+    """在独立子进程拟合 C 的 L 树，再用同一公开 gate 留下训练前后指标。"""
+    from .industrial import predict_rows
+    from .monitoring import metrics
+
+    candidate_dir = work_dir / "candidate"  # 与原基线训练器共用 SDK 候选目录格式。
+    if candidate_dir.exists():
+        raise FileExistsError("候选目录已存在，不覆盖旧实验")
+    environment = os.environ.copy()
+    environment.update(PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8",
+                       OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1]) + os.pathsep + environment.get("PYTHONPATH", "")
+    command = [sys.executable, "-B", "-m", "zhixun_sdk.c_tree", "--train", str(train_path),
+               "--parent", str(parent_checkpoint), "--output", str(candidate_dir),
+               "--epochs", str(plan["epochs"]), "--learning-rate", str(plan["learning_rate"]),
+               "--stage-id", f"sdk-round-{round_index:02d}-trial-{trial_index:02d}"]
+    timeout = int(os.environ.get("ZHIXUN_TRAIN_TIMEOUT", "600"))
+    if remaining_seconds is not None:
+        timeout = max(1, min(timeout, remaining_seconds - 20))
+    started = time.monotonic()
+    process = subprocess.run(command, cwd=work_dir, env=environment, text=True,
+                             encoding="utf-8", errors="replace", capture_output=True,
+                             timeout=timeout, check=False)
+    if process.returncode:
+        raise RuntimeError(f"C 树训练失败：{(process.stderr or process.stdout)[-1500:]}")
+    checkpoint = candidate_dir / "checkpoint.npz"
+    if not checkpoint.is_file() or checkpoint.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("C 树检查点缺失或超过 SDK 产物限制")
+    report = json.loads((candidate_dir / "training.json").read_text(encoding="utf-8"))
+    parent_model = load_model("C", str(parent_checkpoint))
+    if (report.get("train_rows") != sum(bool(line) for line in train_path.read_text(
+            encoding="utf-8").splitlines()) or
+            report.get("initial_steps") != parent_model.meta["steps"] or
+            report.get("final_steps", 0) <= parent_model.meta["steps"] or
+            report.get("completed_epochs") != plan["epochs"]):
+        raise ValueError("C 树训练回执与父检查点或实际训练池不一致")
+    gate_rows = [json.loads(line) for line in gate_path.read_text(encoding="utf-8").splitlines() if line]
+    before = metrics(gate_rows, predict_rows("C", parent_checkpoint, gate_rows), "C", [])
+    after = metrics(gate_rows, predict_rows("C", checkpoint, gate_rows), "C", [])
+    report.update(parent_checkpoint_sha256="sha256:" + hashlib.sha256(parent_checkpoint.read_bytes()).hexdigest(),
+                  checkpoint_sha256="sha256:" + hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+                  train_sha256="sha256:" + hashlib.sha256(train_path.read_bytes()).hexdigest(),
+                  validation_sha256="sha256:" + hashlib.sha256(gate_path.read_bytes()).hexdigest(),
+                  source_sha256={"c_tree.py": "sha256:" + hashlib.sha256(
+                      (Path(__file__).parent / "c_tree.py").read_bytes()).hexdigest()},
+                  validation_before=before, validation_after=after,
+                  validation_rows=len(gate_rows), training_seconds=time.monotonic() - started,
+                  configuration={"model_type": "c-l-tree", "parent_weights_reused": False,
+                                 "epochs": plan["epochs"], "learning_rate": plan["learning_rate"],
+                                 "batch_size_used": False, "optimizer_used": "HistGradientBoostingRegressor"})
+    (candidate_dir / "training.json").write_text(json.dumps(report, ensure_ascii=False, indent=2),
+                                                   encoding="utf-8")
+    return candidate_dir, report
 
 
 def train_from_parent(task_id: str, parent_checkpoint: Path, train_path: Path,
@@ -200,6 +263,9 @@ def train_from_parent(task_id: str, parent_checkpoint: Path, train_path: Path,
                       round_index: int, trial_index: int = 1,
                       remaining_seconds: int | None = None) -> tuple[Path, dict]:
     """以 SDK 父检查点为来源启动训练；核对续训或显式权重重置的真实报告。"""
+    if task_id == "C" and plan.get("model_type") == "c-l-tree":
+        return _train_c_tree(parent_checkpoint, train_path, selection_path, work_dir,
+                             plan, round_index, trial_index, remaining_seconds)
     baseline_root = package_root(task_id)
     candidate_dir = work_dir / "candidate"
     if candidate_dir.exists():
@@ -270,8 +336,14 @@ def train_from_parent(task_id: str, parent_checkpoint: Path, train_path: Path,
                 fpt_label_mode == "plateau" and cnn_mode != "single"):
             raise ValueError("C FPT 标签只支持单层 CNN 的 plateau 实验模式")
         command.extend(("--fpt-label-mode", fpt_label_mode))
+        adaptation_mode = os.environ.get("ZHIXUN_C_ADAPTATION_MODE", "standard")
+        if adaptation_mode not in ("standard", "head-parent", "full-device-parent",
+                                   "full-device-parent-trend", "full-device-parent-highlife"):
+            raise ValueError("ZHIXUN_C_ADAPTATION_MODE 不受支持")
+        command.extend(("--adaptation-mode", adaptation_mode))
     else:
         fpt_label_mode = "none"
+        adaptation_mode = "standard"
     degradation_features = (task_id in ("B", "C") and
                             os.environ.get(f"ZHIXUN_{task_id}_DEGRADATION_FEATURES") == "1")
     if degradation_features:
@@ -358,6 +430,8 @@ def train_from_parent(task_id: str, parent_checkpoint: Path, train_path: Path,
              training_report.get("configuration", {}).get("input_preprocessing") != input_preprocessing) or
             (task_id == "C" and
              training_report.get("configuration", {}).get("fpt_label_mode") != fpt_label_mode) or
+            (task_id == "C" and
+             training_report.get("configuration", {}).get("adaptation_mode") != adaptation_mode) or
             (task_id == "C" and fpt_label_mode == "plateau" and
              (training_report.get("fpt_labels", {}).get("source_train_sha256") !=
               training_report.get("train_sha256") or
@@ -373,6 +447,23 @@ def train_from_parent(task_id: str, parent_checkpoint: Path, train_path: Path,
         raise ValueError("候选训练报告未证明真实续训")
     if candidate_checkpoint.stat().st_size > 64 * 1024 * 1024:
         raise ValueError("候选检查点超过 SDK 产物限制")
+    if task_id == "C" and plan.get("model_type") == "c-ukf":
+        from .c_ukf import fit_extension
+
+        # 扩展只从本候选实际训练池拟合；父 MLP 已由原训练器真正续训。
+        training_rows = [json.loads(line) for line in train_path.read_text(
+            encoding="utf-8").splitlines() if line]
+        extension = candidate_dir / "extension.npz"
+        training_report["ukf_extension"] = fit_extension(
+            training_rows, load_model("C", str(candidate_checkpoint)), extension)
+        training_report["ukf_extension"]["sha256"] = "sha256:" + hashlib.sha256(
+            extension.read_bytes()).hexdigest()
+        # 这三个模块共同决定 UKF 拟合和逐行预测，来源摘要需覆盖完整实现。
+        ukf_sources = ("c_ukf.py", "c_ukf_reference.py", "c_ukf_filters.py", "c_ukf_mixture.py")
+        training_report["ukf_extension"]["source_sha256"] = "sha256:" + hashlib.sha256(
+            b"".join((Path(__file__).parent / name).read_bytes() for name in ukf_sources)).hexdigest()
+        (candidate_dir / "training.json").write_text(
+            json.dumps(training_report, ensure_ascii=False, indent=2), encoding="utf-8")
     return candidate_dir, training_report
 
 

@@ -92,7 +92,10 @@ def _classification_analysis(rows: list[dict], history_rows: list[dict],
 def _regression_analysis(task_id: str, rows: list[dict], outputs: list[dict]) -> dict:
     """按当前可见标签汇总残差方向及可识别设备组的误差。"""
     if not rows:
-        return {"prediction_errors": {"status": "insufficient"}}
+        result = {"prediction_errors": {"status": "insufficient"}}
+        if task_id == "C":
+            result["life_range_errors"] = {"status": "insufficient", "rows": 0}
+        return result
     errors = np.asarray([output["outputs"]["value"] - row["answer"]
                          for row, output in zip(rows, outputs)], dtype=np.float64)
     group_pattern = (r"^xjtu_(Bearing\d+_\d+)_s" if task_id == "B" else
@@ -110,7 +113,7 @@ def _regression_analysis(task_id: str, rows: list[dict], outputs: list[dict]) ->
     worst_groups = dict(sorted(group_metrics.items(),
                                key=lambda item: item[1]["rmse"], reverse=True)[:8])
     unit = "minutes" if task_id == "B" else "cycles"
-    return {"prediction_errors": {
+    result = {"prediction_errors": {
         "status": "tested", "method": "parent prediction minus true remaining life on current visible monitor rows",
         "sample_scope": "current monitor rows only; no gate or hidden rows",
         "unit": unit, "signed_bias": float(np.mean(errors)),
@@ -118,6 +121,56 @@ def _regression_analysis(task_id: str, rows: list[dict], outputs: list[dict]) ->
         "absolute_error_p90": float(np.percentile(np.abs(errors), 90)),
         "eligible_group_count": len(group_metrics), "worst_group_metrics": worst_groups,
         "group_note": "only the eight highest-RMSE groups with visible IDs and at least five rows are shown"}}
+    if task_id == "C":
+        result["life_range_errors"] = _c_life_range_analysis(rows, outputs, errors)
+    return result
+
+
+def _c_life_range_analysis(rows: list[dict], outputs: list[dict],
+                           errors: np.ndarray) -> dict:
+    """按真实剩余寿命和可见设备编号汇总 C 的偏差，只提供诊断证据。"""
+    true_life = np.asarray([row["answer"] for row in rows], dtype=np.float64)
+    predicted_life = np.asarray([output["outputs"]["value"] for output in outputs],
+                                dtype=np.float64)
+    life_ranges = {"high_rul": true_life >= 150, "low_rul": true_life < 60}
+    by_range = {}
+    for name, selected in life_ranges.items():
+        count = int(selected.sum())
+        by_range[name] = {"status": "tested" if count >= 20 else "insufficient",
+                          "rows": count}
+        if count >= 20:
+            by_range[name].update({
+                "mean_true_rul": float(true_life[selected].mean()),
+                "mean_predicted_rul": float(predicted_life[selected].mean()),
+                "signed_bias_pred_minus_true": float(errors[selected].mean()),
+                "rmse": float(np.sqrt(np.mean(np.square(errors[selected])))),
+                "underestimate_fraction": float(np.mean(errors[selected] < 0)),
+                "overestimate_fraction": float(np.mean(errors[selected] > 0)),
+            })
+
+    # 设备编号只用于已公开监测行的误差归因，预测入口仍只接收单行特征。
+    high_device_errors = defaultdict(list)
+    for row, error, high in zip(rows, errors, life_ranges["high_rul"]):
+        match = re.match(r"^(fd\d+)_train_u(\d+)_c", row["id"])
+        if high and match:
+            high_device_errors[":".join(match.groups())].append(float(error))
+    device_biases = sorted(({"device": device, "rows": len(values),
+                             "signed_bias_pred_minus_true": float(np.mean(values))}
+                            for device, values in high_device_errors.items() if len(values) >= 20),
+                           key=lambda item: item["signed_bias_pred_minus_true"])
+    return {
+        "status": "tested" if any(item["status"] == "tested" for item in by_range.values())
+                  else "insufficient",
+        "method": "parent prediction minus true RUL; high: true RUL >= 150, low: true RUL < 60",
+        "sample_scope": "current labeled monitor rows only; no gate or hidden rows",
+        "unit": "cycles", "minimum_rows_per_range_or_device": 20,
+        "high_rul": by_range["high_rul"], "low_rul": by_range["low_rul"],
+        "high_rul_device_summary": {
+            "eligible_devices": len(device_biases),
+            "highest_signed_bias_device": device_biases[-1] if device_biases else None,
+            "lowest_signed_bias_devices": device_biases[:3],
+        },
+    }
 
 
 def _normalization_analysis(task_id: str, rows: list[dict], checkpoint,

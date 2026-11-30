@@ -77,6 +77,8 @@ class Model:
             raise ValueError("invalid optimizer")
         if m.get("regularization", "none") not in ("none", "l2", "kl"):
             raise ValueError("invalid regularization")
+        if type(m.get("class_balanced_sampling", False)) is not bool:
+            raise ValueError("invalid class-balanced sampling flag")
         for name in ("weight_decay", "regularization_strength"):
             value = m.get(name, 0.0)
             if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0:
@@ -167,8 +169,11 @@ class Model:
         strength = self.meta.get("regularization_strength", 0.0)  # 正则化损失的权重。
         optimizer = self.meta.get("optimizer", "Adam")  # 旧检查点缺少字段时仍按原 Adam 加载。
         weight_decay = self.meta.get("weight_decay", 0.0)  # AdamW 对权重施加的解耦衰减。
+        balanced_sampling = self.meta.get("class_balanced_sampling", False)  # 仅 A 实验：每轮等量抽取可见类别。
         if regularization == "kl" and (self.meta["task"] != "classification" or parent_model is None):
             raise ValueError("KL regularization requires a classification parent model")
+        if balanced_sampling and self.meta["task"] != "classification":
+            raise ValueError("class-balanced sampling requires classification")
         teacher = parent_model.predict(x) if regularization == "kl" else None
         x = self.normalized(x)
         if y.shape != (len(x),) or not len(x):
@@ -183,7 +188,19 @@ class Model:
         for _ in range(epochs):
             # Epoch-indexed shuffling makes split/resumed execution reproduce a continuous run.
             rng = np.random.default_rng(np.random.SeedSequence([self.meta["seed"], self.meta["epochs"]]))
-            order = rng.permutation(len(x))
+            if balanced_sampling:
+                # 保持训练文件 ID 唯一，只在内存中按类别重抽样；每个 epoch 总步数不变。
+                class_positions = [np.flatnonzero(target == label)
+                                   for label in range(len(self.meta["classes"]))]
+                present_positions = [positions for positions in class_positions if len(positions)]
+                per_class, remainder = divmod(len(x), len(present_positions))
+                drawn = np.concatenate([
+                    rng.choice(positions, per_class + (index < remainder),
+                               replace=per_class + (index < remainder) > len(positions))
+                    for index, positions in enumerate(present_positions)])
+                order = rng.permutation(drawn)
+            else:
+                order = rng.permutation(len(x))
             loss_sum = 0.0
             for start in range(0, len(order), self.meta["batch_size"]):
                 indices = order[start:start + self.meta["batch_size"]]

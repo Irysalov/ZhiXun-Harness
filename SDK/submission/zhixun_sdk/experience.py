@@ -6,6 +6,42 @@ import json
 import os
 
 
+PLAN_FIELDS = ("action", "model_type", "epochs", "learning_rate", "batch_size",
+               "pool_mode", "new_data_fraction", "old_new_ratio", "optimizer",
+               "weight_decay", "regularization", "regularization_strength",
+               "normalization_blend", "next_train_fraction")
+
+
+def compact_trial(trial: dict) -> dict:
+    """保留一项候选的可复用参数与评估结论，不把审计原文重复发给模型。"""
+    plan = trial.get("plan") or {}  # 真正提交的候选方案；reason 留在完整事件中供人工查看。
+    pool = trial.get("pool") or {}  # 训练池只传新旧行数和实际抽样方式。
+    gate = trial.get("evaluation") or {}  # 开发 gate 的同集父/候选主指标。
+    group = trial.get("group_check") or {}  # 设备检查只传汇总和退化最明显的设备。
+    recent_gate = trial.get("recent_gate_check") or {}  # B 后续小批次的独立留出检查。
+    review = trial.get("verifier_review") or {}  # Gate_2 的最终动作及来源。
+    ranked_groups = sorted((group.get("groups") or {}).items(),
+                           key=lambda item: item[1].get("gain", 0))[:3]
+    return {
+        "attempt": trial.get("attempt"), "status": trial.get("status"),
+        "plan": {key: plan[key] for key in PLAN_FIELDS if key in plan},
+        "pool": {key: pool[key] for key in ("selected_new", "selected_old",
+                                         "new_sampling", "old_sampling") if key in pool},
+        "gate": {key: gate[key] for key in ("metric", "parent", "candidate", "gain",
+                                             "accuracy_gain", "forgotten_classes") if key in gate},
+        "group_check": {"status": group.get("status"),
+                        "group_macro_gain": group.get("group_macro_gain"),
+                        "worst_group_gain": group.get("worst_group_gain"),
+                        "worst_groups": [{"name": name, "gain": score.get("gain")}
+                                         for name, score in ranked_groups]},
+        "recent_gate_check": {key: recent_gate[key] for key in
+                              ("status", "rows", "gain", "accepted") if key in recent_gate},
+        "review": {key: review[key] for key in ("action", "basis", "status") if key in review},
+        "accepted": trial.get("accepted"), "error_type": trial.get("error_type"),
+        "duplicate_of": trial.get("duplicate_of"),
+    }
+
+
 def make_event(rnd, parent_sha: str, round_evidence: dict | None,
                plan: dict | None, decision: str, reason: str,
                evaluation_gain: float | None = None,
@@ -22,12 +58,19 @@ def make_event(rnd, parent_sha: str, round_evidence: dict | None,
 
 
 def model_experience(events: list[dict]) -> list[dict]:
-    """向下一轮提供最近三轮的方案和实际执行结果，不混淆提议与训练。"""
+    """向下一轮提供最近三轮的短经验；完整理由和门控明细仍留在状态审计区。"""
     allowed_fields = ("round", "new_rows", "supervised_level", "ks_alarm", "plan",
                       "decision", "evaluation_gain", "selection_gain", "analysis")
     summaries = []
     for event in events[-3:]:
         summary = {key: event[key] for key in allowed_fields if key in event}
+        if isinstance(summary.get("plan"), dict):
+            summary["plan"] = {key: summary["plan"][key] for key in PLAN_FIELDS
+                               if key in summary["plan"]}
+        analysis = summary.get("analysis")  # 只回流有来源的原因与下一次调整，不重复事实叙述。
+        if isinstance(analysis, dict):
+            summary["analysis"] = {key: analysis.get(key, [])
+                                   for key in ("likely_causes", "next_adjustments")}
         attempts = event.get("trial_results") or []  # 已获准的训练方案；重复方案也留痕但不执行训练。
         completed = sum("candidate_artifact_id" in trial for trial in attempts)  # 已生成并提交的候选数。
         duplicates = sum(trial.get("status") == "duplicate_candidate" for trial in attempts)
@@ -43,19 +86,16 @@ def model_experience(events: list[dict]) -> list[dict]:
                                 "completed_candidates": completed,
                                 "skipped_duplicates": duplicates,
                                 "model_promoted": event.get("decision") == "CandidateAccepted"}
-        summary["trial_results"] = []
-        for trial in attempts:
-            local = trial.get("evaluation") or {}
-            summary["trial_results"].append({
-                "attempt": trial.get("attempt"), "plan": trial.get("plan"),
-                "accepted": trial.get("accepted"),
-                "acceptance_rule": trial.get("acceptance_rule", "standard_gate"),
-                "gate_accepted": local.get("accepted"), "status": trial.get("status"),
-                "error_type": trial.get("error_type"), "pool": trial.get("pool"),
-                "duplicate_of": trial.get("duplicate_of"),
-                "gate_summary": {key: local.get(key) for key in
-                                 ("metric", "parent", "candidate", "gain", "accuracy_gain",
-                                  "forgotten_classes", "reason")}})
+        if len(attempts) > 2:
+            scored = [(index, trial["evaluation"].get("gain", float("-inf")))
+                      for index, trial in enumerate(attempts)
+                      if isinstance(trial.get("evaluation"), dict)]
+            best_index = max(scored, key=lambda item: item[1])[0] if scored else len(attempts) - 1
+            shown_indices = sorted({best_index, len(attempts) - 1})  # 最有希望与最后一次反馈。
+            summary["omitted_trials"] = len(attempts) - len(shown_indices)
+            summary["trial_results"] = [compact_trial(attempts[index]) for index in shown_indices]
+        else:
+            summary["trial_results"] = [compact_trial(trial) for trial in attempts]
         summaries.append(summary)
     return summaries
 
@@ -82,6 +122,10 @@ def _diagnostic_facts(event: dict, round_evidence: dict | None) -> tuple[list[st
     if event["supervised_level"] == "no_reference":
         options["no_comparable_history"] = {"hypothesis": "缺少同父模型可比历史，训练时机仍需后续轮验证",
                                              "evidence": "supervised_level=no_reference"}
+    b_arrival = (round_evidence or {}).get("b_arrival_evidence") or {}
+    if b_arrival and not b_arrival["can_check_recent_gate"]:
+        observations.append(f"B 近期独立 gate 只有 {b_arrival['recent_gate_rows']} 行；"
+                            "本轮暂不能用它判断后续小批次的上线风险。")
     trials = [item for item in event["trial_results"] if isinstance(item.get("evaluation"), dict)]
     if trials:
         last = trials[-1]

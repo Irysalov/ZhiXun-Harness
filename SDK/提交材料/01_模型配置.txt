@@ -1,1 +1,1 @@
-Qwen/Qwen3.8-27B
+Qwen/Qwen3.5-4B

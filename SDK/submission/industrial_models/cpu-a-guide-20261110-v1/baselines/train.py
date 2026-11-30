@@ -24,9 +24,12 @@ def metrics(model, data):
     expected = data["y"]
     if model.meta["task"] == "classification":
         labels = predicted.argmax(axis=1)
-        observed = sorted(set(expected.tolist()) | set(labels.tolist()))
-        f1 = [2 * np.sum((labels == label) & (expected == label)) /
-              (np.sum(labels == label) + np.sum(expected == label)) for label in observed]
+        # Macro-F1 始终按任务定义的全部气体类别求平均，避免缺失类别抬高分数。
+        f1 = []
+        for label in range(len(model.meta["classes"])):
+            denominator = np.sum(labels == label) + np.sum(expected == label)
+            f1.append(2 * np.sum((labels == label) & (expected == label)) / denominator
+                      if denominator else 0.0)
         result = {"accuracy": float(np.mean(labels == expected)), "macro_f1": float(np.mean(f1))}
         if "SevereFault" in model.meta["classes"]:
             severe = model.meta["classes"].index("SevereFault")
@@ -90,6 +93,13 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
     model.meta["weight_decay"] = weight_decay  # 只在 AdamW 下作用于两个权重矩阵。
     model.meta["regularization"] = regularization  # none、l2 或 A 分类任务可用的 kl。
     model.meta["regularization_strength"] = regularization_strength  # 正则化项的损失权重。
+    sampling_flag = os.environ.get("ZHIXUN_A_CLASS_BALANCED_SAMPLING", "0")  # 仅本地 A 对照启用。
+    if sampling_flag not in ("0", "1") or (sampling_flag == "1" and config["profile"] != "A"):
+        raise ValueError("class-balanced sampling is supported only for A with flag 0 or 1")
+    if sampling_flag == "1":
+        model.meta["class_balanced_sampling"] = True
+    else:
+        model.meta.pop("class_balanced_sampling", None)
     if optimizer == "Adam" and weight_decay != 0:
         raise ValueError("Adam does not use decoupled weight decay")
     if regularization == "kl" and (config["task"] != "classification" or not resume):
@@ -136,6 +146,7 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
                   "configuration": {"hidden": model.meta["hidden"], "activation": "tanh", "optimizer": optimizer,
                       "weight_decay": weight_decay, "regularization": regularization,
                       "regularization_strength": regularization_strength,
+                      "class_balanced_sampling": sampling_flag == "1",
                       "adam_beta1": .9, "adam_beta2": .999, "adam_epsilon": 1e-8, "gradient_clip_norm": 5.0,
                       "feature_clip": [-10.0, 10.0],
                       "normalization": ("training_pool_blend" if blend else

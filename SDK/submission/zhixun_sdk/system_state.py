@@ -28,7 +28,8 @@ def read_state(rnd) -> dict:
                 "expected_parent_sha256": rnd.parent.checkpoint_sha256,
                 "seen": {}, "historical_ids": [], "trained_ids": [], "first_seen": {},
                 "validation_sha256": None, "events": [], "heldout_roles": {},
-                "split_mode": None, "group_roles": {}, "plan_traces": [],
+                "split_mode": None, "group_roles": {}, "arrival_device_roles": {},
+                "plan_traces": [],
                 "parent_start_round": 0, "next_train_fraction": .70}
     state = json.loads(state_path.read_text(encoding="utf-8"))
     if (state.get("version") != 1 or state.get("dataset_key") != rnd.dataset_key or
@@ -42,7 +43,8 @@ def read_state(rnd) -> dict:
             not isinstance(state.get("plan_traces", []), list) or
             type(state.get("parent_start_round", 0)) is not int or
             not isinstance(state.get("heldout_roles", {}), dict) or
-            not isinstance(state.get("group_roles", {}), dict)):
+            not isinstance(state.get("group_roles", {}), dict) or
+            not isinstance(state.get("arrival_device_roles", {}), dict)):
         raise ValueError("状态轮次、任务或父检查点与 SDK 本轮不一致")
     state.setdefault("next_train_fraction", .70)  # 兼容旧状态；调整只用于尚未到达的新行。
     return state

@@ -10,6 +10,9 @@ from functools import lru_cache
 
 import numpy as np
 
+from .c_prediction_smoothing import CausalPredictionSmoother, enabled as c_smoothing_enabled
+from .c_ukf import CUKFPredictor
+
 
 PACKAGE_NAMES = {
     "A": "cpu-a-guide-20261110-v1",
@@ -79,14 +82,27 @@ def verify_parent_code(rnd, task_id: str) -> Path:
     checkpoints = rnd.parent.descriptor["checkpoint_paths"]
     if "checkpoint.npz" not in checkpoints:
         raise ValueError("当前版本只支持官方 checkpoint.npz")
+    for relative in checkpoints:
+        rnd.parent.path(relative)  # 包括已采纳候选的 extension.npz，逐项核对平台 SHA。
     return rnd.parent.path("checkpoint.npz")
 
 
 @lru_cache(maxsize=8)
 def load_model(task_id: str, checkpoint: str):
     """只读加载检查点并检查 profile；缓存供 SDK 单样本预测循环复用。"""
-    model_module, _ = original_modules(task_id)
-    model = model_module.Model.load(checkpoint)
+    if task_id == "C":
+        # 先读取检查点元数据；原 MLP 不必加载仅供树实验使用的 sklearn。
+        with np.load(checkpoint, allow_pickle=False) as content:
+            checkpoint_metadata = json.loads(str(content["metadata"]))
+        if checkpoint_metadata.get("model_type") == "c-l-tree":
+            from .c_tree import CTreeModel
+            model = CTreeModel.load(Path(checkpoint))
+        else:
+            model_module, _ = original_modules(task_id)
+            model = model_module.Model.load(checkpoint)
+    else:
+        model_module, _ = original_modules(task_id)
+        model = model_module.Model.load(checkpoint)
     if model.meta.get("profile") != task_id:
         raise ValueError("预测检查点与数据集代号不符")
     return model
@@ -127,6 +143,14 @@ def predict_rows(task_id: str, checkpoint: Path, rows: list[dict],
                  feature_cache: FeatureCache | None = None) -> list[dict]:
     """按给定行顺序预测；B/C 时间候选与正式入口使用相同匿名续接规则。"""
     model = load_model(task_id, str(checkpoint))
+    extension = checkpoint.parent / "extension.npz"  # C 候选随检查点交付的因果滤波参数。
+    if task_id == "C" and extension.is_file():
+        predictor = CUKFPredictor(extension, model)
+        cache = feature_cache if feature_cache is not None else FeatureCache(model.meta["paths"])
+        return [{"outputs": {"value": predictor.predict(np.asarray(
+            cache.values(task_id, row), dtype=np.float64))}} for row in rows]
+    if task_id == "C" and model.meta.get("model_type") == "c-l-tree":
+        return [{"outputs": {"value": float(value)}} for value in model.predict_rows(rows)]
     cache = feature_cache if feature_cache is not None else FeatureCache(model.meta["paths"])
     features = [cache.values(task_id, row) for row in rows]
     if not features:
@@ -152,6 +176,10 @@ def predict_rows(task_id: str, checkpoint: Path, rows: list[dict],
                               for value in values])
     else:
         raw = model.predict(values)
+    if task_id == "C" and model.meta.get("format") == "contest.cpu-mlp.v1" and c_smoothing_enabled():
+        smoother = CausalPredictionSmoother(model.scale)  # 本次批量测量独占历史，绝不跨数据集。
+        raw = np.asarray([smoother.predict(value, prediction)
+                          for value, prediction in zip(values, raw)])
     if task_id == "A":
         return [{"outputs": [{"label": label, "score": float(score)}
                              for label, score in zip(model.meta["classes"], result)]}
@@ -169,6 +197,31 @@ def predict_one(sample, model_dir: Path):
     task_id = sample.dataset_key or os.environ.get("CONTEST_DATASET_KEY")
     if task_id not in PACKAGE_NAMES:
         raise ValueError("预测上下文没有 A/B/C 数据集身份")
+    if task_id == "C":
+        model = load_model(task_id, str(artifact))
+        extension = artifact.parent / "extension.npz"  # 只读取平台挂载的当前候选扩展。
+        if extension.is_file():
+            identity = (str(artifact), sample.artifact_id)
+            if _ONLINE_PREDICTION is None or _ONLINE_PREDICTION[0] != identity:
+                _ONLINE_PREDICTION = (identity, CUKFPredictor(extension, model))
+            _, data_module = original_modules("C")
+            paths, values = data_module.flatten(sample.inputs)
+            if paths != model.meta["paths"]:
+                raise ValueError("C UKF 预测行与父模型特征 schema 不一致")
+            return {"value": _ONLINE_PREDICTION[1].predict(np.asarray(values, dtype=np.float64))}
+        if model.meta.get("model_type") == "c-l-tree":
+            return {"value": float(model.predict_rows([{"inputs": sample.inputs}])[0])}
+        if model.meta.get("format") == "contest.cpu-mlp.v1" and c_smoothing_enabled():
+            identity = (str(artifact), sample.artifact_id)  # 产物切换时清除旧预测进程的历史。
+            if _ONLINE_PREDICTION is None or _ONLINE_PREDICTION[0] != identity:
+                _ONLINE_PREDICTION = (identity, CausalPredictionSmoother(model.scale))
+            _, data_module = original_modules("C")
+            paths, values = data_module.flatten(sample.inputs)
+            if paths != model.meta["paths"]:
+                raise ValueError("C 预测行与父模型特征 schema 不一致")
+            features = np.asarray(values, dtype=np.float64)  # 当前行按父模型路径展开的特征。
+            raw = float(model.predict(features[None, :])[0])
+            return {"value": _ONLINE_PREDICTION[1].predict(features, raw)}
     if task_id in ("B", "C"):
         model = load_model(task_id, str(artifact))
         if model.meta.get("temporal_window_length") or (task_id == "B" and model.meta.get("history_support")):

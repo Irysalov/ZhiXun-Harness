@@ -342,14 +342,31 @@ class Model:
             result += degradation @ self.params["degradation_w"]
         return hidden, result
 
-    def fit(self, x, y, epochs, *, parent_model=None, windows=None):
-        """从当前权重续训；可选 L2/KL 约束，AdamW 使用与 Adam 兼容的一阶、二阶状态。"""
+    def fit(self, x, y, epochs, *, parent_model=None, windows=None,
+            adaptation_mode="standard", sample_weights=None,
+            trajectory_pairs=None, reference_params=None):
+        """从当前权重续训；C 对照可固定末层、设备权重、父约束及同机轨迹损失。"""
         if self.meta["format"] == CNN_SINGLE_FORMAT:
             return single_fit(self, x, y, epochs, windows, None)
         if self.meta["format"] == CNN_PAPER_FORMAT:
             return paper_fit(self, x, y, epochs, windows, None)
         if type(epochs) is not int or not 1 <= epochs <= 10000:
             raise ValueError("epochs must be between 1 and 10000")
+        c_modes = ("standard", "head-parent", "full-device-parent",
+                   "full-device-parent-trend", "full-device-parent-highlife")
+        if adaptation_mode not in c_modes or (adaptation_mode != "standard" and
+                (self.meta.get("profile") != "C" or self.meta["format"] != "contest.cpu-mlp.v1")):
+            raise ValueError("C 训练方法只支持原始 MLP 的指定对照组")
+        if adaptation_mode != "standard":
+            if reference_params is None or any(name not in reference_params for name in self.params):
+                raise ValueError("C 父权重约束缺少本轮父参数")
+            if sample_weights is not None and (sample_weights.shape != (len(x),) or
+                    not np.all(np.isfinite(sample_weights)) or np.any(sample_weights <= 0)):
+                raise ValueError("C 设备权重数量或取值不合法")
+            if adaptation_mode.endswith("trend") and (trajectory_pairs is None or
+                    trajectory_pairs.ndim != 2 or trajectory_pairs.shape[1] != 2 or
+                    np.any(trajectory_pairs < 0) or np.any(trajectory_pairs >= len(x))):
+                raise ValueError("C 轨迹损失缺少同机合法样本对")
         regularization = self.meta.get("regularization", "none")  # 本次续训采用的正则化类型。
         strength = self.meta.get("regularization_strength", 0.0)  # 正则化损失的权重。
         optimizer = self.meta.get("optimizer", "Adam")  # 旧检查点缺少字段时仍按原 Adam 加载。
@@ -404,15 +421,38 @@ class Model:
                         delta += strength * (current_probabilities - target_probabilities) / len(indices)
                 else:
                     error = logits[:, 0] - expected
-                    loss_sum += float(np.sum(error ** 2))
-                    delta = (2 * error / len(indices))[:, None]
+                    row_weights = (sample_weights[indices] if sample_weights is not None else
+                                   np.ones(len(indices)))  # 每台训练发动机的总权重可保持相同。
+                    if adaptation_mode.endswith("highlife"):
+                        row_weights = row_weights * (1 + ((y[indices] >= 150) & (error < 0)))
+                    loss_sum += float(np.sum(row_weights * error ** 2))
+                    delta = (2 * row_weights * error / len(indices))[:, None]
                 gradients = {"w2": hidden.T @ delta, "b2": delta.sum(axis=0)}
                 if history_batch is not None:
                     gradients["temporal_w"] = history_batch.T @ delta
                 if degradation_batch is not None:
                     gradients["degradation_w"] = degradation_batch.T @ delta
-                hidden_delta = (delta @ self.params["w2"].T) * (1 - hidden ** 2)
-                gradients.update(w1=batch.T @ hidden_delta, b1=hidden_delta.sum(axis=0))
+                if adaptation_mode != "head-parent":
+                    hidden_delta = (delta @ self.params["w2"].T) * (1 - hidden ** 2)
+                    gradients.update(w1=batch.T @ hidden_delta, b1=hidden_delta.sum(axis=0))
+                if adaptation_mode.endswith("trend"):
+                    # 每对样本按其较早行归属一个 mini-batch，另一端可在别的 batch。
+                    active_pairs = trajectory_pairs[np.isin(trajectory_pairs[:, 0], indices)]
+                    if len(active_pairs):
+                        pair_rows = np.concatenate((active_pairs[:, 0], active_pairs[:, 1]))
+                        pair_input = x[pair_rows]
+                        pair_hidden, pair_output = self.forward(pair_input)
+                        pair_count = len(active_pairs)
+                        gap_error = ((pair_output[:pair_count, 0] - pair_output[pair_count:, 0]) -
+                                     (target[active_pairs[:, 0]] - target[active_pairs[:, 1]]))
+                        loss_sum += len(indices) * .05 * float(np.mean(gap_error ** 2))
+                        gap_gradient = 2 * .05 * gap_error / pair_count
+                        pair_delta = np.concatenate((gap_gradient, -gap_gradient))[:, None]
+                        gradients["w2"] += pair_hidden.T @ pair_delta
+                        gradients["b2"] += pair_delta.sum(axis=0)
+                        pair_hidden_delta = (pair_delta @ self.params["w2"].T) * (1 - pair_hidden ** 2)
+                        gradients["w1"] += pair_input.T @ pair_hidden_delta
+                        gradients["b1"] += pair_hidden_delta.sum(axis=0)
                 if self.meta["format"] == CNN_CONVERTED_FORMAT:
                     gradients["cnn_lag_w"] = np.einsum("btd,bh->tdh", cnn_batch[:, :-1, :],
                                                        hidden_delta)
@@ -420,8 +460,14 @@ class Model:
                     gradients.update(residual_gradients(cnn_cache, delta, self.params))
                 if regularization == "l2":
                     for name in ("w1", "w2"):
-                        loss_sum += len(indices) * strength * .5 * float(np.sum(self.params[name] ** 2))
-                        gradients[name] += strength * self.params[name]
+                        if name in gradients:
+                            loss_sum += len(indices) * strength * .5 * float(np.sum(self.params[name] ** 2))
+                            gradients[name] += strength * self.params[name]
+                if adaptation_mode != "standard":
+                    for name in gradients:
+                        difference = self.params[name] - reference_params[name]
+                        loss_sum += len(indices) * .1 * float(np.mean(difference ** 2))
+                        gradients[name] += .2 * difference / difference.size
                 norm = math.sqrt(sum(float(np.sum(g * g)) for g in gradients.values()))
                 if not math.isfinite(norm):
                     raise ValueError("nonfinite gradient")

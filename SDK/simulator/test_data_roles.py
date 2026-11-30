@@ -23,10 +23,13 @@ sys.path.insert(0, str(SDK_ROOT / "submission"))
 from simulator.host import (PYTRIO_MODEL_ID, PYTRIO_MODEL_IDS, SimulatedPlatform, _ChunkedUpload, baseline_fixture_root,
                             Round, source_manifest, verify_local_sources)  # noqa: E402
 from simulator.audit import RoundAudit  # noqa: E402
-from simulator.experiments import (_group, grouped_arrival_batches, load_public,
+from simulator.experiments import (_group, b_platform_sparse_batches, device_trajectory_batches,
+                                   grouped_arrival_batches, load_public,
                                    score_group_names)  # noqa: E402
 from simulator.run import prepare_snapshots  # noqa: E402
-from zhixun_sdk.data_roles import RoundData, assign_structured_roles, split_round  # noqa: E402
+from zhixun_sdk.analysis_tools import _regression_analysis  # noqa: E402
+from zhixun_sdk.data_roles import (RoundData, assign_structured_roles, default_mode,
+                                   bearing_id_visibility, split_round)  # noqa: E402
 from zhixun_sdk.experience import model_experience, summarize_round  # noqa: E402
 from zhixun_sdk.industrial import FeatureCache, load_model, original_modules, predict_rows  # noqa: E402
 from zhixun_sdk.improver import request_plan, validate_plan  # noqa: E402
@@ -34,29 +37,114 @@ from zhixun_sdk.monitoring import (available_monitoring_history, evidence,
                                    performance_history_settings, recent_reference_rows,
                                    select_performance_history, training_permission)  # noqa: E402
 from zhixun_sdk.platform_data import PublicData, receive_public  # noqa: E402
-from zhixun_sdk.strategy import STRATEGY_VERSION, build_context, round_time_budget  # noqa: E402
+from zhixun_sdk.strategy import (STRATEGY_VERSION, build_context, round_time_budget,
+                                 staged_decision_enabled)  # noqa: E402
 from zhixun_sdk.system_state import digest, save_state  # noqa: E402
+from zhixun_sdk.successor import finish_round  # noqa: E402
 from zhixun_sdk.target import build_training_pool, candidate_fingerprint  # noqa: E402
 from zhixun_sdk.verifier import group_guard, local_gate, verify_candidate  # noqa: E402
+
+
+class RemainingLifeAnalysisTests(unittest.TestCase):
+    """检查寿命分段诊断只读取当前公开监测行的标签与父模型预测。"""
+
+    def test_c_reports_opposite_biases_and_device_difference(self):
+        """整体误差会掩盖高寿命低估和低寿命高估，设备差异也不能省略。"""
+        rows = ([{"id": f"fd001_train_u0001_c{cycle}", "answer": 200}
+                 for cycle in range(1, 21)] +
+                [{"id": f"fd001_train_u0002_c{cycle}", "answer": 200}
+                 for cycle in range(1, 21)] +
+                [{"id": f"fd001_train_u0003_c{cycle}", "answer": 20}
+                 for cycle in range(1, 21)])
+        outputs = ([{"outputs": {"value": 100}} for _ in range(20)] +
+                   [{"outputs": {"value": 210}} for _ in range(20)] +
+                   [{"outputs": {"value": 40}} for _ in range(20)])
+        analysis = _regression_analysis("C", rows, outputs)["life_range_errors"]
+        self.assertEqual(analysis["high_rul"]["signed_bias_pred_minus_true"], -45)
+        self.assertEqual(analysis["low_rul"]["signed_bias_pred_minus_true"], 20)
+        self.assertEqual(analysis["high_rul_device_summary"]["eligible_devices"], 2)
+        self.assertEqual(analysis["high_rul_device_summary"]["lowest_signed_bias_devices"][0][
+            "signed_bias_pred_minus_true"], -100)
+        self.assertEqual(analysis["high_rul_device_summary"]["highest_signed_bias_device"][
+            "signed_bias_pred_minus_true"], 10)
+        self.assertNotIn("life_range_errors", _regression_analysis("B", rows, outputs))
+
+    def test_c_marks_short_or_empty_monitor_range_insufficient(self):
+        """缺少足够标签时返回不足，而非误判为没有高寿命偏差。"""
+        rows = [{"id": "fd001_train_u0001_c1", "answer": 200}]
+        outputs = [{"outputs": {"value": 100}}]
+        analysis = _regression_analysis("C", rows, outputs)["life_range_errors"]
+        self.assertEqual(analysis["high_rul"]["status"], "insufficient")
+        self.assertEqual(analysis["low_rul"]["status"], "insufficient")
+        self.assertEqual(_regression_analysis("C", [], [])["life_range_errors"]["rows"], 0)
 
 
 class DataRoleTests(unittest.TestCase):
     """只测角色决策和累计恢复，不调用工业模型或平台网络。"""
 
+    def test_rollback_defaults_are_task_specific(self):
+        """A 保留额外训练判断，B/C 回到单阶段；C 采用原稳定划分。"""
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual([default_mode(task) for task in "ABC"],
+                             ["structure-aware", "structure-aware", "structure-aware"])
+            self.assertEqual([staged_decision_enabled(task) for task in "ABC"],
+                             [True, False, False])
+
+    def test_bearing_id_visibility_uses_only_public_fields(self):
+        """统计可解析的公开 ID，并明确区分训练 ID 与预测输入。"""
+        rows = [
+            {"id": "xjtu_Bearing1_5_s000001", "inputs": {"features": [1]}},
+            {"id": "xjtu_Bearing1_5_s000002", "inputs": {"features": [2]}},
+            {"id": "opaque-3", "inputs": {"features": [3], "device_id": "private"}},
+        ]
+        visibility = bearing_id_visibility(rows, rows[1:])
+        self.assertEqual(visibility["cumulative_rows_with_bearing_id"], 2)
+        self.assertEqual(visibility["new_rows_with_bearing_id"], 1)
+        self.assertEqual(visibility["distinct_visible_bearings"], 1)
+        self.assertEqual(visibility["explicit_device_fields_in_inputs"], ["device_id"])
+        self.assertFalse(visibility["predict_sample_id_available_in_sdk"])
+        self.assertNotIn("Bearing1_5", json.dumps(visibility))
+        self.assertNotIn("private", json.dumps(visibility))
+
+    def test_bearing_visibility_is_in_finish_record_configuration(self):
+        """训练和不训练的完成帧都能把简短统计送入平台报告。"""
+        received = []
+        rnd = SimpleNamespace(call_ids=["model-call-1"],
+                              finish=lambda **kwargs: received.append(kwargs))
+        visibility = bearing_id_visibility(
+            [{"id": "xjtu_Bearing2_5_s000001", "inputs": {"features": [1]}}], [])
+        finish_round(rnd, "baseline", None, "保留父模型", [], visibility)
+        self.assertEqual(received[0]["configuration"]["device_id_visibility"], visibility)
+        self.assertEqual(received[0]["model_call_ids"], ["model-call-1"])
+
     def test_default_split_uses_new_rows(self):
-        """未设置模式时，本轮新行约七成训练、三成共用评估 gate。"""
+        """B 的公开 ID 不含轴承号时，自动退回稳定的七三抽样。"""
         rows = [{"id": f"sample-{index:02d}"} for index in range(20)]
         state = {}
         with patch.dict(os.environ, {}, clear=True):
             divided = split_round("B", 2, state,
                                   PublicData(rows, [], rows, rows), [])
-        self.assertEqual(divided.role_summary["mode"], "stable-three-way")
+        self.assertEqual(divided.role_summary["mode"], "structure-aware")
+        self.assertEqual(divided.role_summary["structure_status"], "unrecognized_ids")
         self.assertEqual((len(divided.training_rows), len(divided.monitor_rows),
                           len(divided.pending_training_rows)), (14, 14, 14))
         self.assertEqual((len(divided.selection_rows), len(divided.gate_rows)), (0, 6))
         self.assertFalse({row["id"] for row in divided.training_rows} &
                          ({row["id"] for row in divided.selection_rows} |
                           {row["id"] for row in divided.gate_rows}))
+
+    def test_b_default_time_blocks_follow_next_fraction(self):
+        """B 可解析轴承号时留时间间隔，下一轮比例会改变训练时点数。"""
+        rows = [{"id": f"xjtu_Bearing1_5_s{number:06d}"} for number in range(1, 41)]
+        with patch.dict(os.environ, {}, clear=True):
+            default = split_round("B", 1, {}, PublicData(rows, [], rows, rows), [])
+            adjusted = split_round("B", 1, {"next_train_fraction": .5},
+                                   PublicData(rows, [], rows, rows), [])
+        self.assertEqual(default.role_summary["structure_status"], "applied")
+        self.assertEqual((len(default.training_rows), len(default.gate_rows)), (26, 10))
+        self.assertEqual((len(adjusted.training_rows), len(adjusted.gate_rows)), (18, 18))
+        self.assertEqual(default.role_summary["unused"], 4)
+        self.assertEqual(default.role_summary["new_unused"], 4)
 
     def test_next_round_uses_previously_selected_train_fraction(self):
         """模型本轮设定的比例只改变后续首次到达行的角色。"""
@@ -147,6 +235,16 @@ class DataRoleTests(unittest.TestCase):
         self.assertFalse(set(state["heldout_roles"]) & {row["id"] for row in divided.pending_training_rows})
         self.assertFalse({row["id"] for row in divided.selection_rows} &
                          {row["id"] for row in divided.gate_rows})
+
+    def test_c_single_engines_across_rounds_eventually_create_gate(self):
+        """每批仅一台新发动机时，第二批也能建立与训练设备隔离的 gate。"""
+        first = [{"id": "fd001_train_u0001_c00001"}]
+        second = [{"id": "fd001_train_u0002_c00001"}]
+        first_roles = assign_structured_roles("C", first)
+        previous = {"fd001:0001": first_roles[first[0]["id"]]}
+        second_roles = assign_structured_roles("C", second, prior_engine_roles=previous)
+        self.assertEqual(first_roles[first[0]["id"]], "train")
+        self.assertEqual(second_roles[second[0]["id"]], "gate")
 
     def test_c_structured_gate_covers_uneven_fd_subsets_across_rounds(self):
         """多工况发动机数量不均时，累计 gate 覆盖四个 FD 且整机角色固定。"""
@@ -408,7 +506,8 @@ class LocalAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
             root = Path(temporary) / "platform"
             platform = SimulatedPlatform("A", [train], validation, root, model_action="NoTrain")
-            with patch.dict(os.environ, {"PYTRIO_API_KEY": "test-only-secret"}):
+            with patch.dict(os.environ, {"PYTRIO_API_KEY": "test-only-secret",
+                                       "ZHIXUN_STAGED_DECISION": "0"}):
                 result = platform.run_round(1)
             logs = root / "round-01" / "logs"
             summary = json.loads((logs / "summary.json").read_text(encoding="utf-8"))
@@ -445,7 +544,8 @@ class LocalAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
             root = Path(temporary) / "platform"  # 本测试的独立模拟平台目录。
             platform = SimulatedPlatform("B", [train], validation, root, model_action="Train")
-            with patch.dict(os.environ, {"ZHIXUN_TRAIN_TRIGGER_POLICY": "performance-drift"}):
+            with patch.dict(os.environ, {"ZHIXUN_TRAIN_TRIGGER_POLICY": "performance-drift"}), \
+                    patch("zhixun_sdk.runner.MIN_B_RECENT_GATE_ROWS", 1):
                 result = platform.run_round(1)
             state = json.loads((root / "round-01" / "saved_state" /
                                 "zhixun_state.json").read_text(encoding="utf-8"))
@@ -488,7 +588,8 @@ class LocalAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=SDK_ROOT / "simulator") as temporary:
             root = Path(temporary) / "platform"
             platform = SimulatedPlatform("A", [train], validation, root, model_action="InvalidPlan")
-            platform.run_round(1)
+            with patch.dict(os.environ, {"ZHIXUN_STAGED_DECISION": "0"}):
+                platform.run_round(1)
             logs = root / "round-01" / "logs"
             summary = json.loads((logs / "summary.json").read_text(encoding="utf-8"))
             self.assertIsNone(summary["plan"])
@@ -604,7 +705,9 @@ class LocalAuditTests(unittest.TestCase):
             root = Path(temporary) / "platform"
             platform = SimulatedPlatform("B", [train], validation, root, model_action="Train")
             original_model = platform._model
-            with patch.object(platform, "_model", side_effect=revise_after_rejection), \
+            with patch("zhixun_sdk.runner.MIN_B_RECENT_GATE_ROWS", 1), \
+                    patch("zhixun_sdk.verifier.MIN_B_RECENT_GATE_ROWS", 1), \
+                    patch.object(platform, "_model", side_effect=revise_after_rejection), \
                     patch("zhixun_sdk.verifier.local_gate", side_effect=reject_once):
                 result = platform.run_round(1)
             state = json.loads((root / "round-01" / "saved_state" /
@@ -873,6 +976,28 @@ class TrainingExtensionTests(unittest.TestCase):
 class StrategyIsolationTests(unittest.TestCase):
     """旧状态也必须先过滤，才能进入后续轮次的模型提示。"""
 
+    def test_b_prompt_identifies_last_real_trial_after_empty_rounds(self):
+        """B 连续空轮之后仍引用真实完成的候选，不虚构上一轮 gate 失败。"""
+        trial = {"attempt": 1, "candidate_artifact_id": "candidate-1",
+                 "plan": {"action": "Train", "epochs": 50},
+                 "evaluation": {"metric": "rmse", "parent": 100.0,
+                                "candidate": 90.0, "gain": .1},
+                 "recent_gate_check": {"status": "tested", "rows": 20,
+                                       "gain": .08, "accepted": True}}
+        events = [{"round": 1, "decision": "CandidateAccepted", "trial_results": [trial]}]
+        events.extend({"round": number, "decision": "Keep", "trial_results": []}
+                      for number in (2, 3, 4))
+        rnd = SimpleNamespace(dataset_key="B", round_index=5, wall_seconds=600,
+                              max_output_tokens=1024)
+        evidence = {"supervised": {"level": "insufficient"},
+                    "input_ks": {"is_drift": None}, "data_roles": {"mode": "structure-aware"},
+                    "b_arrival_evidence": {"can_check_recent_gate": False}}
+        context = build_context(rnd, evidence, events,
+                                {"learning_rate": .001, "batch_size": 128}, {})
+        self.assertEqual(context["last_completed_trial"]["round"], 1)
+        self.assertEqual(context["last_completed_trial"]["trial"]["gate"]["gain"], .1)
+        self.assertNotIn("candidate-1", json.dumps(context["recent_experience"], ensure_ascii=False))
+
     def test_gate_result_in_old_event_is_absent_from_model_context(self):
         """只回流显式的候选结果摘要，不回流旧事件中任意塞入的明细。"""
         previous_event = {"round": 1, "parent_sha256": "old-parent", "new_rows": 30,
@@ -915,6 +1040,45 @@ class StrategyIsolationTests(unittest.TestCase):
         diagnosis, _ = summarize_round(SimpleNamespace(model=model, max_output_tokens=512),
                                        blocked_event)
         self.assertTrue(any("没有执行续训" in fact for fact in diagnosis["observations"]))
+
+    def test_experience_prompt_keeps_results_without_repeating_long_reasons(self):
+        """长理由留在审计事件，模型提示只接收参数、结果和最差设备。"""
+        long_reason = "训练理由" * 1500
+        trial = {"attempt": 1, "plan": {"action": "Train", "epochs": 50,
+                                         "reason": long_reason},
+                 "pool": {"selected_new": 100, "selected_old": 20},
+                 "evaluation": {"metric": "rmse", "parent": 100.0,
+                                "candidate": 95.0, "gain": .05},
+                 "group_check": {"status": "tested", "group_macro_gain": .02,
+                                 "worst_group_gain": -.08,
+                                 "groups": {f"device-{index}": {"gain": -.01 * index}
+                                            for index in range(20)}},
+                 "verifier_review": {"action": "accept", "reason": long_reason},
+                 "candidate_artifact_id": "candidate-1", "accepted": True}
+        event = {"round": 1, "plan": trial["plan"], "decision": "CandidateAccepted",
+                 "trial_results": [trial],
+                 "analysis": {"observations": [long_reason],
+                              "likely_causes": [{"code": "candidate_improved",
+                                                 "evidence": "gate.rmse: 100 -> 95"}],
+                              "next_adjustments": []}}
+        compact = model_experience([event])[0]
+        payload = json.dumps(compact, ensure_ascii=False)
+        self.assertLess(len(payload), 1200)
+        self.assertEqual(compact["trial_results"][0]["gate"]["candidate"], 95.0)
+        self.assertEqual(len(compact["trial_results"][0]["group_check"]["worst_groups"]), 3)
+        self.assertNotIn(long_reason, payload)
+
+    def test_many_trials_keep_best_and_latest_in_prompt(self):
+        """一轮有多项候选时保留最优与末次反馈，全部结果仍留在事件中。"""
+        trials = [{"attempt": index, "plan": {"action": "Train", "epochs": index},
+                   "evaluation": {"metric": "rmse", "gain": gain}}
+                  for index, gain in enumerate((-.2, .04, -.1, -.3), start=1)]
+        event = {"round": 1, "decision": "Keep", "trial_results": trials}
+        short = model_experience([event])[0]
+        self.assertEqual([item["attempt"] for item in short["trial_results"]], [2, 4])
+        self.assertEqual(short["omitted_trials"], 2)
+        self.assertEqual(short["execution"]["attempts"], 4)
+        self.assertEqual(len(event["trial_results"]), 4)
 
     def test_inherited_state_redacts_local_api_key(self):
         """方案原文即使回显本地密钥，也不能把密钥带进下一轮状态。"""
@@ -964,6 +1128,20 @@ class StrategyIsolationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "version 只能"):
             validate_plan(plan, evidence, {"task": "regression"})
 
+    def test_optional_null_and_adam_decay_do_not_discard_first_plan(self):
+        """4B 回显可选 null 或给 Adam 写衰减时，保留训练动作和原始建议。"""
+        plan = {"action": "Train", "reason": "从父模型续训并检查 gate",
+                "epochs": 10, "learning_rate": .002, "batch_size": 256,
+                "pool_mode": "all-untrained", "optimizer": "Adam",
+                "weight_decay": .01, "next_train_fraction": None}
+        evidence = {"data_roles": {"pending_train": 100, "gate": 30}}
+        result = validate_plan(plan, evidence, {"profile": "C", "task": "regression"})
+        self.assertEqual(result["action"], "Train")
+        self.assertNotIn("next_train_fraction", result)
+        self.assertEqual(result["optimizer"], "Adam")
+        self.assertEqual(result["weight_decay"], 0)
+        self.assertEqual(result["requested_weight_decay"], .01)
+
     def test_b_structure_comparison_fixes_normalization_from_training_pool(self):
         """B 结构对照记录模型原建议，并在实际训练方案中使用固定比例。"""
         proposed = {"action": "Train", "reason": "检验训练池归一化", "epochs": 2,
@@ -976,14 +1154,14 @@ class StrategyIsolationTests(unittest.TestCase):
         self.assertEqual(result["requested_normalization_blend"], 0.0)
 
     @patch.dict(os.environ, {"ZHIXUN_C_TRAIN_POLICY": "standard"})
-    def test_c_epoch_limit_preserves_training_and_ab_ranges(self):
-        """C 的高 epoch 请求被截到上限；A/B 的原训练范围不变。"""
+    def test_c_standard_training_preserves_epoch_request(self):
+        """C 常规模式保留训练器合法范围内的请求，与 A/B 一致。"""
         proposed = {"action": "Train", "reason": "比较跨设备误差", "epochs": 4500,
                     "learning_rate": .001, "batch_size": 128, "pool_mode": "all-untrained"}
         evidence = {"data_roles": {"pending_train": 20, "gate": 10}}
         c_plan = validate_plan(proposed, evidence, {"profile": "C", "task": "regression"})
-        self.assertEqual(c_plan["epochs"], 500)
-        self.assertEqual(c_plan["requested_epochs"], 4500)
+        self.assertEqual(c_plan["epochs"], 4500)
+        self.assertNotIn("requested_epochs", c_plan)
         self.assertEqual(proposed["epochs"], 4500)
         for task_id, task_type in (("A", "classification"), ("B", "regression")):
             result = validate_plan(proposed, evidence, {"profile": task_id, "task": task_type})
@@ -994,9 +1172,8 @@ class StrategyIsolationTests(unittest.TestCase):
         context = build_context(rnd, evidence, [],
                                 {"profile": "C", "task": "regression",
                                  "learning_rate": .001, "batch_size": 128}, {})
-        self.assertIn("最多 500", context["plan_options"]["epochs"])
-        self.assertTrue(any("500 epoch" in item and "不要继续增大或重复" in item
-                            for item in context["decision_requirements"]))
+        self.assertIn("1..10000", context["plan_options"]["epochs"])
+        self.assertFalse(any("500 epoch" in item for item in context["decision_requirements"]))
         earlier_failure = {"round": 1, "trial_results": [{
             "attempt": 2, "plan": {"epochs": 500},
             "evaluation": {"metric": "rmse", "gain": -0.02,
@@ -1005,8 +1182,7 @@ class StrategyIsolationTests(unittest.TestCase):
         remembered = build_context(rnd, evidence, [earlier_failure, *later_rounds],
                                    {"profile": "C", "task": "regression",
                                     "learning_rate": .001, "batch_size": 128}, {})
-        self.assertEqual(remembered["epoch_limit_feedback"]["count"], 1)
-        self.assertEqual(remembered["epoch_limit_feedback"]["latest"]["round"], 1)
+        self.assertNotIn("epoch_limit_feedback", remembered)
 
     def test_optional_b_epoch_limit_matches_prompt_and_actual_plan(self):
         """只在显式启用 B 实验开关时，把超额请求截到 500 并记录原请求。"""
@@ -1197,6 +1373,96 @@ class GateCalibrationTests(unittest.TestCase):
                 for batch in arrivals:
                     self.assertEqual({_group(task, row).split(":")[0] for row in batch},
                                      {"fd001", "fd002", "fd003", "fd004"})
+
+    def test_b_platform_sparse_arrivals_preserve_device_time_and_sealing(self):
+        """B 的 1/5/8 轮模拟仅下发可见新行，后续片段不早于同轴承的先前片段。"""
+        _, _, available, scoring = load_public("B", 0, 20261123, "task-grouped")
+        arrivals = b_platform_sparse_batches(available)
+        self.assertEqual([number for number, batch in enumerate(arrivals, 1) if batch],
+                         [1, 5, 8])
+        self.assertEqual(len(arrivals[4]), 9)
+        self.assertEqual(len(arrivals[7]), 54)
+        self.assertEqual({row["id"] for batch in arrivals for row in batch},
+                         {row["id"] for row in available})
+        self.assertFalse({row["id"] for row in scoring} &
+                         {row["id"] for batch in arrivals for row in batch})
+        for bearing in {_group("B", row) for row in available}:
+            previous_time = 0
+            for batch in arrivals:
+                times = [int(row["id"].rsplit("_s", 1)[1]) for row in batch
+                         if _group("B", row) == bearing]
+                if times:
+                    self.assertGreater(min(times), previous_time)
+                    previous_time = max(times)
+
+    def test_device_trajectory_arrivals_keep_whole_devices(self):
+        """B/C 非空轮只含一台完整设备；未选中的设备不进入十轮或封存集。"""
+        for task, fold in (("B", 1), ("C", 6)):
+            _, _, available, scoring = load_public(task, fold, 20261123, "task-grouped")
+            arrivals, undelivered = device_trajectory_batches(task, available, 20261123)
+            released = [row for batch in arrivals for row in batch]
+            released_ids = {row["id"] for row in released}
+            self.assertEqual(len(arrivals), 10)
+            self.assertTrue(all(len({_group(task, row) for row in batch}) <= 1
+                                for batch in arrivals))
+            self.assertEqual(len(released_ids), len(released))
+            self.assertFalse(released_ids & {row["id"] for row in scoring + undelivered})
+            self.assertEqual(released_ids | {row["id"] for row in undelivered},
+                             {row["id"] for row in available})
+            for device in {_group(task, row) for row in released}:
+                self.assertEqual({row["id"] for row in released if _group(task, row) == device},
+                                 {row["id"] for row in available if _group(task, row) == device})
+
+    def test_first_complete_engine_waits_for_independent_gate(self):
+        """首台 C 发动机全部用于训练角色，第二台才可整体进入独立 gate。"""
+        first = [{"id": f"fd001_train_u0001_c{cycle:05d}"} for cycle in range(1, 21)]
+        second = [{"id": f"fd002_train_u0001_c{cycle:05d}"} for cycle in range(1, 21)]
+        first_roles = assign_structured_roles("C", first)
+        second_roles = assign_structured_roles("C", second,
+                                               prior_engine_roles={"fd001:0001": "train"})
+        self.assertEqual(set(first_roles.values()), {"train"})
+        self.assertEqual(set(second_roles.values()), {"gate"})
+
+    def test_device_isolated_roles_survive_cumulative_redelivery(self):
+        """无设备编号时仍按到达轮次隔离整机，累计重发不改训练和 gate 身份。"""
+        for task in ("B", "C"):
+            first = [{"id": f"opaque-first-{index}"} for index in range(20)]
+            second = [{"id": f"opaque-second-{index}"} for index in range(30)]
+            state = {}
+            with patch.dict(os.environ, {"ZHIXUN_SPLIT_MODE": "device-isolated"}):
+                round_one = split_round(task, 1, state,
+                                        PublicData(first, [], first, first), [])
+                round_two = split_round(task, 2, state,
+                                        PublicData(first + second, [], second,
+                                                   first + second), [])
+                round_three = split_round(task, 3, state,
+                                          PublicData(first + second, [], [],
+                                                     first + second), [])
+            self.assertEqual(len(round_one.training_rows), 20)
+            self.assertFalse(round_one.gate_rows)
+            self.assertEqual(len(round_two.training_rows), 20)
+            self.assertEqual(len(round_two.pending_training_rows), 20)
+            self.assertEqual(len(round_two.gate_rows), 30)
+            self.assertFalse(round_two.monitor_rows)
+            self.assertEqual(len(round_three.training_rows), 20)
+            self.assertEqual(len(round_three.gate_rows), 30)
+            self.assertEqual(state["arrival_device_roles"], {"1": "train", "2": "gate"})
+
+    def test_gate_only_arrival_exposes_pending_training_opportunity(self):
+        """新设备全留给 gate 时，方案输入仍明确指出此前带标签行尚未训练。"""
+        rnd = SimpleNamespace(dataset_key="B", round_index=5, wall_seconds=600,
+                              max_output_tokens=1024)
+        evidence = {"data_roles": {"mode": "device-isolated", "pending_train": 114,
+                                   "gate": 52, "new_train": 0, "new_gate": 52}}
+        task = {"profile": "B", "task": "regression", "learning_rate": .001,
+                "batch_size": 128}
+        context = build_context(rnd, evidence, [], task, {})
+        opportunity = context["device_training_opportunity"]
+        self.assertTrue(opportunity["can_test_candidate_now"])
+        self.assertFalse(opportunity["parent_has_trained_pending_rows"])
+        self.assertEqual(opportunity["pending_labeled_rows"], 114)
+        self.assertTrue(any("首次可用独立设备" in item
+                            for item in context["decision_requirements"]))
 
 
 class ChunkedUploadTests(unittest.TestCase):

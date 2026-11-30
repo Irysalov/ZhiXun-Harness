@@ -174,7 +174,7 @@ class _ChunkedUpload:
 
     def __init__(self, kind: str, files: list[dict], directory: Path):
         """固定本次上传的文件名、大小和摘要，创建独立暂存目录。"""
-        allowed = ({"checkpoint.npz", "training.json", "history.jsonl"} if kind == "candidate"
+        allowed = ({"checkpoint.npz", "extension.npz", "training.json", "history.jsonl"} if kind == "candidate"
                    else {"zhixun_state.json"} if kind == "state" else set())
         if not allowed or not isinstance(files, list) or not 1 <= len(files) <= 64:
             raise ValueError("上传类型或文件数量非法")
@@ -437,7 +437,25 @@ class SimulatedPlatform:
                 context = json.loads(user)
             except json.JSONDecodeError:
                 context = {}  # 模拟模型把校验反馈当作纠错请求，返回可执行的停止决定。
-            if "diagnostic_request" in context:
+            if context.get("decision_stage") == "gate_1":
+                if self.model_action == "Scheduled":
+                    need_train = context["round"] in self.train_rounds
+                elif self.model_action == "Rule":
+                    need_train = context["evidence"]["supervised"]["level"] == "drift"
+                elif self.model_action == "Replay":
+                    need_train = self.replay_plans.get(context["round"], {}).get("action") == "Train"
+                else:
+                    need_train = self.model_action == "Train"
+                content = json.dumps({"need_train": need_train,
+                                      "reason": "模拟模型依据公开证据判断训练时机"}, ensure_ascii=False)
+            elif "gate" in context and "attempts_remaining" in context:
+                approved = (context["gate"].get("accepted") and
+                            context["device_groups"].get("accepted", True))
+                action = "accept" if approved else "retry" if context["attempts_remaining"] else "keep"
+                content = json.dumps({"action": action,
+                                      "basis": "overall" if approved else "risk",
+                                      "reason": "模拟模型核对同一 gate 上的父候选对照"}, ensure_ascii=False)
+            elif "diagnostic_request" in context:
                 facts = context["diagnostic_request"]
                 codes = list(facts["hypothesis_options"])[:1]
                 content = json.dumps({"hypothesis_codes": codes, "next_adjustments": []},
@@ -479,7 +497,8 @@ class SimulatedPlatform:
                 frame.get("parent_checkpoint_sha256") != parent_sha):
             raise ValueError("候选使用了错误父模型")
         descriptor = frame["artifact"]
-        if (descriptor.get("checkpoint_paths") != ["checkpoint.npz"] or
+        if (descriptor.get("checkpoint_paths") not in (["checkpoint.npz"],
+                                                      ["checkpoint.npz", "extension.npz"]) or
                 descriptor.get("code_paths") != [] or
                 descriptor.get("predict_argv") != ["python3", "/app/harness.py", "predict"]):
             raise ValueError("候选声明与当前工业模型协议不一致")

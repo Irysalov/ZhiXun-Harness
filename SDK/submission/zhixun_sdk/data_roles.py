@@ -12,12 +12,19 @@ import re
 from .platform_data import PublicData, split_validation
 
 
-MODES = ("fixed-validation", "stable-three-way", "structure-aware")
+MODES = ("fixed-validation", "stable-three-way", "structure-aware", "device-isolated")
 DEFAULT_MODE = MODES[1]
 _A_ID = re.compile(r"^gas_b(\d+)_")
 BEARING_SNAPSHOT_ID = re.compile(r"^xjtu_(Bearing\d+_\d+)_s(\d+)$")
 _C_ID = re.compile(r"^(fd\d+)_train_u(\d+)_c(\d+)$")
 ENGINE_CYCLE_ID = _C_ID  # C 的公开样本 ID：子集、发动机编号、当前循环。
+DEVICE_INPUT_FIELDS = frozenset({"bearing", "bearing_id", "device", "device_id",
+                                 "equipment_id", "machine_id", "unit_id", "asset_id"})
+
+
+def default_mode(task_id: str) -> str:
+    """三个任务默认按来源、轴承时块或完整发动机分配训练与 gate。"""
+    return "structure-aware"
 
 
 @dataclass(frozen=True)
@@ -30,6 +37,34 @@ class RoundData:
     selection_rows: list[dict]  # 仅旧 fixed-validation 实验分支使用；默认分支为空。
     gate_rows: list[dict]  # 上线门控用，不参与训练或生成方案。
     role_summary: dict  # 本轮划分模式和各用途数量，供记录与大模型参考。
+
+
+def bearing_id_visibility(training_rows: list[dict], new_rows: list[dict]) -> dict:
+    """只用 B 的公开训练行统计设备编号可见性，供平台轮次报告展示。
+
+    输入分别是平台本轮累计公开行和首次到达行；只输出数量与输入字段名，
+    不保存样本 ID、轴承编号、特征值或隐藏预测行。
+    """
+    # 可解析编号只表示训练行的 id 符合公开数据格式，不代表预测样本也提供 id。
+    visible_bearings = set()
+    cumulative_parseable = 0
+    input_fields = set()
+    for row in training_rows:
+        match = BEARING_SNAPSHOT_ID.fullmatch(row["id"])
+        if match:
+            cumulative_parseable += 1
+            visible_bearings.add(match.group(1))
+        input_fields.update(row["inputs"])
+    new_parseable = sum(BEARING_SNAPSHOT_ID.fullmatch(row["id"]) is not None
+                        for row in new_rows)
+    return {"public_cumulative_rows": len(training_rows),
+            "public_new_rows": len(new_rows),
+            "cumulative_rows_with_bearing_id": cumulative_parseable,
+            "new_rows_with_bearing_id": new_parseable,
+            "distinct_visible_bearings": len(visible_bearings),
+            "public_input_fields": sorted(input_fields),
+            "explicit_device_fields_in_inputs": sorted(input_fields & DEVICE_INPUT_FIELDS),
+            "predict_sample_id_available_in_sdk": False}
 
 
 def _id_hash(value: str) -> bytes:
@@ -70,14 +105,16 @@ def assign_structured_roles(task_id: str, rows: list[dict], *,
             role_by_id.update(assign_stable_roles(group_rows))
         return role_by_id
     if task_id == "B":
+        # 每 20 个时点保留两处间隔；下一轮比例决定其余时点的训练/gate 边界。
+        train_end = min(17, max(3, round(20 * train_fraction) - 1))
         for row in rows:
             match = BEARING_SNAPSHOT_ID.fullmatch(row["id"])
             if match is None:
                 return None
             # 固定的二十快照周期可跨批次复现，角色交界处留一快照间隔。
             position = (int(match.group(2)) - 1) % 20
-            role_by_id[row["id"]] = ("train" if 1 <= position <= 13 else
-                                     "gate" if 15 <= position <= 19 else "unused")
+            role_by_id[row["id"]] = ("train" if 1 <= position <= train_end else
+                                     "gate" if train_end + 2 <= position <= 19 else "unused")
         return role_by_id
     engine_rows = defaultdict(list)  # 同一台发动机的全部可见循环共用一个角色。
     for row in rows:
@@ -99,7 +136,12 @@ def assign_structured_roles(task_id: str, rows: list[dict], *,
             prior_gate_count[subset] += 1
     new_count = {subset: len(keys) for subset, keys in remaining.items()}
     engine_count = len(engine_rows)
-    gate_count = min(engine_count - 1, max(1, round(engine_count * (1 - train_fraction)))) if engine_count >= 2 else 0
+    known_count = sum(prior_count.values())  # 已分配的发动机也计入目标比例，避免单机逐轮下发时永远没有 gate。
+    known_gate_count = sum(prior_gate_count.values())
+    target_gate_count = round((known_count + engine_count) * (1 - train_fraction))
+    if known_count + engine_count >= 2 and known_gate_count == 0:
+        target_gate_count = max(1, target_gate_count)
+    gate_count = min(engine_count, max(0, target_gate_count - known_gate_count))
     gate_engines = set()  # 本轮被完整留出的发动机，训练和 gate 不共享循环。
     selected_by_subset = defaultdict(int)
     for _ in range(gate_count):
@@ -129,7 +171,7 @@ def split_round(task_id: str, round_index: int, state: dict,
     validation_rows = public_data.validation_rows
     newly_arrived_rows = public_data.newly_arrived_rows
     pending_training_rows = public_data.pending_training_rows
-    mode = os.environ.get("ZHIXUN_SPLIT_MODE", DEFAULT_MODE)
+    mode = os.environ.get("ZHIXUN_SPLIT_MODE", default_mode(task_id))
     if mode not in MODES:
         raise ValueError(f"未知数据划分方式：{mode}")
     if state.get("split_mode") not in (None, mode):
@@ -148,8 +190,39 @@ def split_round(task_id: str, round_index: int, state: dict,
     # 平台公开 train 只含逐轮下发的新数据；首轮全部样本也要固定用途并监测。
     eligible_arrivals = newly_arrived_rows
     train_fraction = state.get("next_train_fraction", .70)  # 上一轮方案只影响本轮首次下发的行。
-    if mode == MODES[1]:
+    if mode == "device-isolated":
+        if task_id not in ("B", "C"):
+            raise ValueError("整设备隔离只适用于 B/C")
+        arrival_roles = state.setdefault("arrival_device_roles", {})  # 首次到达的整台设备到固定用途。
+        assigned_roles = {}
+        if eligible_arrivals:
+            role_policy = (os.environ.get("ZHIXUN_C_DEVICE_ROLE_POLICY", "target-ratio")
+                           if task_id == "C" else "target-ratio")
+            if role_policy not in ("target-ratio", "paired-fd"):
+                raise ValueError("ZHIXUN_C_DEVICE_ROLE_POLICY 不受支持")
+            if role_policy == "paired-fd":
+                visible_engines = {_engine_id(row["id"]) for row in eligible_arrivals}
+                if len(visible_engines) == 1 and None not in visible_engines:
+                    fd_subset = next(iter(visible_engines)).split(":", 1)[0]
+                else:
+                    fd_subset = None  # 编号不可解析时仍按整轮交替，绝不拆开一台设备。
+                earlier_fds = state.setdefault("arrival_device_fds", {})
+                same_fd_arrivals = sum(value == fd_subset for value in earlier_fds.values())
+                arrival_role = "train" if same_fd_arrivals % 2 == 0 else "gate"
+                earlier_fds[str(round_index)] = fd_subset
+            else:
+                device_count = len(arrival_roles) + 1  # 只计有新数据的轮次，每轮恰好一台完整设备。
+                prior_gate_count = sum(role == "gate" for role in arrival_roles.values())
+                target_gate_count = round(device_count * (1 - train_fraction))
+                if device_count >= 2 and prior_gate_count == 0:
+                    target_gate_count = max(1, target_gate_count)
+                arrival_role = "gate" if prior_gate_count < target_gate_count else "train"
+            assigned_roles = {row["id"]: arrival_role for row in eligible_arrivals}
+            arrival_roles[str(round_index)] = arrival_role
+        structure_status = "whole_arrival_device"
+    elif mode == MODES[1]:
         assigned_roles = assign_stable_roles(eligible_arrivals, train_fraction)
+        structure_status = "not_requested"  # 本轮没有尝试按设备结构分配。
     else:
         if task_id == "C":
             remembered_engine_roles = state.setdefault("group_roles", {})
@@ -167,9 +240,13 @@ def split_round(task_id: str, round_index: int, state: dict,
             for row in new_engine_rows:
                 remembered_engine_roles[_engine_id(row["id"])] = assigned_roles[row["id"]]
         else:
-            assigned_roles = assign_structured_roles(task_id, eligible_arrivals)
+            assigned_roles = assign_structured_roles(
+                task_id, eligible_arrivals, train_fraction=train_fraction)
         if assigned_roles is None:
             assigned_roles = assign_stable_roles(eligible_arrivals, train_fraction)
+            structure_status = "unrecognized_ids"  # 公开 ID 不含可解析设备编号。
+        else:
+            structure_status = "applied"
     train_caps_json = os.environ.get("ZHIXUN_TRAIN_CAPS")
     if train_caps_json:
         train_caps_by_round = json.loads(train_caps_json)
@@ -192,7 +269,22 @@ def split_round(task_id: str, round_index: int, state: dict,
         "gate": len(gate_rows), "pending_train": len(allowed_pending_rows),
         "new_train": len(monitor_rows),
         "new_gate": sum(role == "gate" for role in assigned_roles.values()),
+        "new_unused": sum(role == "unused" for role in assigned_roles.values()),
         "train_fraction": train_fraction,
-        "heldout": len(heldout_roles), "unused": sum(role == "unused" for role in heldout_roles.values())}
+        "arrival_unit": "whole_device" if mode == "device-isolated" else "sample_or_group",
+        "assigned_device_count": (len(state.get("arrival_device_roles", {}))
+                                  if mode == "device-isolated" else None),
+        "gate_device_count": (len({_engine_id(row["id"]) for row in gate_rows
+                                   if _engine_id(row["id"]) is not None})
+                              if task_id == "C" and mode == "structure-aware" else
+                              sum(role == "gate" for role in state.get("arrival_device_roles", {}).values())
+                              if mode == "device-isolated" else None),
+        "train_device_count": (len({_engine_id(row["id"]) for row in allowed_training_rows
+                                    if _engine_id(row["id"]) is not None})
+                               if task_id == "C" and mode == "structure-aware" else None),
+        "device_role_policy": (os.environ.get("ZHIXUN_C_DEVICE_ROLE_POLICY", "target-ratio")
+                               if task_id == "C" and mode == "device-isolated" else None),
+        "heldout": len(heldout_roles), "unused": sum(role == "unused" for role in heldout_roles.values()),
+        "structure_status": structure_status}
     return RoundData(allowed_training_rows, monitor_rows, allowed_pending_rows,
                      selection_rows, gate_rows, role_summary)

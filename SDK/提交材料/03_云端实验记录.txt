@@ -1,2 +1,2 @@
-https://swanlab.cn/@Irysalvo/zhixun-harness
-使用官方Qwen3.8-27B基础模型，未微调；链接为公开A包实验记录。平台试运行见运行说明。
+https://swanlab.cn/@Irysalvo/zhixun-harness-released/v1/pefdb2/runs
+4B基础模型，未微调；A/B/C各十轮。

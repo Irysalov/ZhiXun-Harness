@@ -97,7 +97,7 @@ def decorate(canvas, document) -> None:
     canvas.drawRightString(width - 42, height - 31, "提交材料 04 / SDK 1.0.5")
     canvas.setStrokeColor(LINE)
     canvas.line(42, 36, width - 42, 36)
-    canvas.drawString(42, 22, "版本日期 2026-11-27")
+    canvas.drawString(42, 22, "版本日期 2026-11-30")
     canvas.drawRightString(width - 42, 22, str(document.page))
     canvas.restoreState()
 
@@ -109,15 +109,15 @@ def main() -> None:
     story = []
 
     story += [para("智训引擎系统运行说明", "title"),
-              para("赛事提交材料 04  |  官方基础模型 Qwen/Qwen3.8-27B（未微调）  |  SDK 1.0.5", "subtitle"),
+              para("赛事提交材料 04  |  官方基础模型 Qwen/Qwen3.5-4B（未微调）  |  SDK 1.0.5", "subtitle"),
               para("本说明按实际执行顺序介绍镜像、数据和模型的来源、一轮如何决策、怎样在本地复现，以及失败时如何保留父模型。平台负责绑定大模型、下发数据和父检查点、保存候选与状态，并完成隐藏评分。")]
     story += section("1 运行环境与交付物")
     story.append(table(("项目", "当前提交约定"), [
-        ("正式评测", "Linux amd64；2 核 CPU、4 GiB 内存、无 GPU；镜像无需直连 PyTRiO。试运行资源由平台另行分配。"),
+        ("正式评测", "Linux amd64；4 核 CPU、8 GiB 内存、无 GPU；镜像通过官方 SDK 模型网关调用 Qwen。"),
         ("镜像入口", "Python 3.11；/app/harness.py；contest.harness.workspace.v2；官方 contest_harness SDK 1.0.5。"),
         ("主要依赖", "NumPy 1.26.4、SciPy 1.15.3、SwanLab 0.10.6；固定 wheel 在构建时离线安装。"),
-        ("工业模型", "A 为原模型；B 为十点因果输入的 32 通道单层 CNN，首次转换显式初始化新权重并在训练报告披露；C 为原 MLP，每轮至多试训一个 1 epoch 候选并保留父模型。"),
-        ("交付文件", "Docker save 归档 02_Harness系统镜像_SDK105_20261127.tar；候选使用 checkpoint.npz，检查点由平台挂载或从本轮工作区提交。"),
+        ("工业模型", "A 为原 MLP；B 为十点因果输入的 32 通道单层 CNN，首次转换显式初始化新权重并在训练报告披露；C 保留父 MLP，并允许由合法训练池拟合 UKF 扩展。"),
+        ("交付文件", "Docker save 归档 02_Harness系统镜像_SDK105_C综合审阅_20261130.tar；候选使用 checkpoint.npz，可附带 extension.npz。"),
     ], [102, 409]))
     story += section("2 平台目录与权限")
     story.append(table(("路径", "权限", "具体用途"), [
@@ -139,38 +139,38 @@ def main() -> None:
         ("predict", "SDK 每读一条样本就调用 contest_submission.predict，并立即输出一条分类分数或非负寿命预测。"),
     ], [89, 422]))
     story.append(Spacer(1, 8))
-    story.append(para("每轮先校验任务、父检查点和上轮状态，再对累计公开行做差分。首次到达行按稳定哈希约 70% 分为监测兼训练角色、30% 分为共用 gate；角色写进跨轮状态，累计重发也不会重新分配。基线旧 train/validation 不进入默认训练池。"))
-    story.append(para("Harness 在父模型更新前预测新监测行，计算任务指标、K-S 与数据分析结果，连同近期实验经验组成 Qwen 的输入。Qwen 经 rnd.model() 返回结构化 Train/NoTrain 方案。A/B 可从同一父检查点尝试至多三个候选；C 的保守提交策略至多训练一次 1 epoch 候选。"))
-    story.append(para("训练池只从获准的累计新行和当前父模型已用过的合法历史行构造，不含 gate。候选在本轮 gate 与父模型比较；A/B 通过才继承候选，C 记录结果后保留父模型。SDK 确认本轮决定和状态后，平台再下发下一轮。"))
+    story.append(para("每轮先校验任务、父检查点和上轮状态，再对累计公开行做差分。首次到达行按任务结构稳定划分训练/监测与 gate：A 兼顾来源及类别，B 按轴承时间块，C 按整台发动机；角色写进跨轮状态，累计重发也不会重新分配。基线旧 train/validation 不进入默认训练池。"))
+    story.append(para("Harness 在父模型更新前预测新监测行，计算任务指标、K-S 与数据分析结果，连同近期实验经验组成 Qwen 的输入。Qwen 经 rnd.model() 返回结构化 Train/NoTrain 方案；A/B/C 均可从同一父检查点逐次尝试至多三个候选。"))
+    story.append(para("训练池只从获准的累计新行和当前父模型已用过的合法历史行构造，不含 gate。候选在本轮 gate 与父模型比较；通过后继承候选，否则保留父模型。SDK 确认本轮决定和状态后，平台再下发下一轮。"))
     story += section("4 模型能调整什么，程序如何验收")
     story.append(table(("方案字段", "作用"), [
         ("action、pool_mode", "决定是否训练，以及使用全部未训新行或最近三轮的未训新行。"),
         ("new_data_fraction、old_new_ratio", "决定本次新行抽取比例与合法历史行回放数量；null 表示回放完整旧池。"),
-        ("epochs、learning_rate、batch_size", "决定训练轮数、学习率和批量；镜像对 B 设 500 epoch 上限，对 C 保守模式实际执行 1 epoch。"),
+        ("epochs、learning_rate、batch_size", "决定训练轮数、学习率和批量；镜像对 B 的单次候选设 500 epoch 上限，C 正常训练并由本轮预算控制。"),
         ("optimizer、regularization", "选择 AdamW/Adam，以及 none、L2 或任务支持的 KL 正则化。"),
         ("normalization_blend", "决定从合法训练池更新归一化统计量的比例；B 当前配置固定为 1。"),
         ("next_train_fraction", "只影响下一批首次到达行的训练/gate 分配，不改变已分配的历史行。"),
     ], [157, 354]))
     story.append(Spacer(1, 6))
-    story.append(para("默认 gate：A 以 Macro-F1 为主，并检查 Accuracy 和足量类别的退化；B/C 以 RMSE 为主，若可识别足量设备组还检查组间收益和最差组。平台公开验证指标单独留档，不替代新数据 gate。"))
+    story.append(para("默认 gate：A 以 Macro-F1 为主，并检查 Accuracy 和足量类别的退化；B 以 RMSE 为主，检查设备等权收益与最差组；C 由 Qwen 综合审阅同集整体 RMSE、设备等权收益和最差设备，单台设备退化不自动否决。平台公开验证指标单独留档，不替代新数据 gate。"))
     story += section("5 SDK 1.0.5 文件上传")
     story.append(para("选手代码仍调用 rnd.submit_candidate(directory, checkpoint_paths=..., code_paths=..., predict_argv=...) 和 rnd.save_state(directory)。SDK 将候选和状态文件按 chunked-v1 分块上传、核对 SHA，并在协议帧中填写 artifact 与父状态摘要。单次上传最多 64 个文件、合计 512 MiB；每轮候选累计上限 1 GiB，实际以 rnd.limits 为准。每轮至少有一次真实 rnd.model() 调用，最终由 rnd.finish() 提交模型选择并等待确认。"))
     story.append(PageBreak())
 
     story += section("6 镜像构建与本地复现")
     story.append(para("在仓库根目录执行。先备齐 Docker 基础镜像及 bundle/wheels，构建过程不从网络下载 Python 依赖。以下命令与当前交付镜像一致。"))
-    story.append(code_line("docker build --network none -f SDK/submission/Dockerfile -t zhixun-harness:sdk105-c-hold-20261127 ."))
+    story.append(code_line("docker build --network none -f SDK/submission/Dockerfile -t zhixun-harness:sdk105-c-gate-review-20261130 ."))
     story.append(Spacer(1, 4))
-    story.append(code_line("docker run --rm --network none --read-only --cpus 2 --memory 4g --tmpfs /tmp:rw,mode=1777 --tmpfs /workspace:rw,uid=65534,gid=65534 zhixun-harness:sdk105-c-hold-20261127 describe"))
+    story.append(code_line("docker run --rm --network none --read-only --cpus 4 --memory 8g --tmpfs /tmp:rw,mode=1777 --tmpfs /workspace:rw,uid=65534,gid=65534 zhixun-harness:sdk105-c-gate-review-20261130 describe"))
     story.append(Spacer(1, 4))
-    story.append(code_line("docker save -o SDK/提交材料/02_Harness系统镜像_SDK105_20261127.tar zhixun-harness:sdk105-c-hold-20261127"))
+    story.append(code_line("docker save -o SDK/提交材料/02_Harness系统镜像_SDK105_C综合审阅_20261130.tar zhixun-harness:sdk105-c-gate-review-20261130"))
     story.append(Spacer(1, 7))
     story.append(para("describe 应返回协议 contest.harness.workspace.v2、host_gateway_rpc 和两类任务声明。本地模拟平台位于 SDK/simulator，不进入镜像；--expected-sdk-root 可阻止误用其他项目副本。"))
     story.append(code_line("& '.\\.venv\\Scripts\\python.exe' -B SDK\\simulator\\run.py --task A --rounds 10 --model-action Train --expected-sdk-root SDK"))
     story.append(Spacer(1, 4))
     story.append(code_line("& '.\\.venv\\Scripts\\python.exe' -B SDK\\simulator\\experiments.py --experiment benchmark --task all --model-action Rule --score-split task-grouped --expected-sdk-root SDK"))
     story.append(Spacer(1, 7))
-    story.append(para("本地 --model-action PyTRiO 加 --model-id Qwen/Qwen3.5-4B 或 Qwen/Qwen3.8-27B 会发生付费调用，当前进程需有 PYTRIO_API_KEY。正式平台在提交页绑定模型并通过 SDK 网关调用，密钥不写入镜像。"))
+    story.append(para("当前本地十轮实验与正式模型配置均使用 Qwen/Qwen3.5-4B。本地 --model-action PyTRiO 调用需要 PYTRIO_API_KEY；正式平台在提交页绑定该模型并通过 SDK 网关调用，密钥不写入镜像。"))
     story += section("7 记录、异常与回滚")
     story.append(table(("情形", "实际处理"), [
         ("实验记录", "每轮在 /workspace 保存计划原文、训练报告、逐 epoch 历史、gate 指标和决定；按可用网络及 SWANLAB_API_KEY 写在线或离线 SwanLab 回执。"),
@@ -181,7 +181,7 @@ def main() -> None:
         ("状态持久化", "zhixun_state.json 在 /workspace 生成，经 SDK 上传并由下一轮 /state 只读挂载；平台确认前不读取下一轮。"),
     ], [112, 399]))
     story.append(Spacer(1, 8))
-    story.append(para("SwanLab 公开查询入口：https://swanlab.cn/@Irysalvo/zhixun-harness。在线写入要求平台同时提供 SWANLAB_API_KEY 和访问网络；否则保留离线回执。完整协议与决策细节见 SDK/contest-harness-sdk-1.0.5/HARNESS_SDK.md、SDK/版本说明.md 和 SDK/关键实验说明.md。"))
+    story.append(para("SwanLab 已上传记录入口：https://swanlab.cn/@Irysalvo/zhixun-harness-released/v1/pefdb2/runs。在线写入要求平台同时提供 SWANLAB_API_KEY 和访问网络；否则保留离线回执。完整协议与决策细节见 SDK/contest-harness-sdk-1.0.5/HARNESS_SDK.md、SDK/版本说明.md 和 SDK/关键实验说明.md。"))
 
     doc.build(story, onFirstPage=decorate, onLaterPages=decorate)
     print(OUTPUT)

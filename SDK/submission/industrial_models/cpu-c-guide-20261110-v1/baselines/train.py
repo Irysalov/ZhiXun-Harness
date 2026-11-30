@@ -5,6 +5,7 @@ import json
 import os
 import platform
 from pathlib import Path
+import re
 import tempfile
 import time
 
@@ -23,6 +24,33 @@ import numpy as np
 from zhixun_sdk.cnn_adaptation import DEFAULT_SINGLE_ARCHITECTURE, SINGLE_ARCHITECTURES
 
 ROOT = Path(__file__).resolve().parent
+_ENGINE_CYCLE_ID = re.compile(r"^(fd\d+)_train_u(\d+)_c(\d+)$")
+ADAPTATION_MODES = ("standard", "head-parent", "full-device-parent",
+                    "full-device-parent-trend", "full-device-parent-highlife")
+
+
+def c_adaptation_inputs(sample_ids, mode):
+    """从合法训练池的公开 ID 构造设备等权和同机五循环配对。"""
+    if mode in ("standard", "head-parent"):
+        return None, None
+    groups = {}  # 每台发动机对应训练池内的行位置和循环号。
+    for position, identity in enumerate(sample_ids):
+        match = _ENGINE_CYCLE_ID.fullmatch(identity)
+        if match is None:
+            raise ValueError("C 设备等权实验需要可解析的公开训练行编号")
+        device = ":".join(match.groups()[:2])
+        groups.setdefault(device, {})[int(match.group(3))] = position
+    counts = {device: len(cycles) for device, cycles in groups.items()}
+    weights = np.asarray([len(sample_ids) / (len(groups) * counts[
+        ":".join(_ENGINE_CYCLE_ID.fullmatch(identity).groups()[:2])])
+        for identity in sample_ids], dtype=np.float64)
+    if mode != "full-device-parent-trend":
+        return weights, None
+    pairs = [(position, cycles[cycle + 5]) for cycles in groups.values()
+             for cycle, position in cycles.items() if cycle + 5 in cycles]
+    if not pairs:
+        raise ValueError("C 轨迹实验的训练池没有同机相隔五循环的样本")
+    return weights, np.asarray(pairs, dtype=np.int64)
 
 
 def metrics(model, data):
@@ -61,7 +89,8 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
               regularization_strength=0.0, normalization_blend=None,
               sequence_length=None, degradation_features=False, cnn_mode=None,
               cnn_initialization="parent", single_architecture=DEFAULT_SINGLE_ARCHITECTURE,
-              input_preprocessing="none", fpt_label_mode="none"):
+              input_preprocessing="none", fpt_label_mode="none",
+              adaptation_mode="standard"):
     """从父检查点续训；仅用本次训练池更新候选归一化并记录实际训练配置。"""
     output = Path(output)
     if output.exists() or output.is_symlink():
@@ -69,6 +98,9 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
     config_path = Path(profile) if str(profile).endswith(".json") else ROOT / "configs" / (str(profile) + ".json")
     config_raw = config_path.read_bytes()
     config = json.loads(config_raw)
+    if adaptation_mode not in ADAPTATION_MODES or (adaptation_mode != "standard" and
+            config.get("profile") != "C"):
+        raise ValueError("训练方法只支持 C 的指定对照组")
     if config.get("profile") not in ("A", "B", "C") or config.get("task") not in ("classification", "regression"):
         raise ValueError("unsupported baseline profile")
     if not isinstance(stage_id, str) or not stage_id.strip() or len(stage_id) > 128:
@@ -91,6 +123,9 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
     model = Model.load(resume) if resume else Model(config["task"], train["paths"], classes,
         train["x"], train["y"], hidden=config["hidden"], seed=config["seed"] if seed is None else seed,
         learning_rate=config["learning_rate"], batch_size=config["batch_size"])
+    inherited_mode = model.meta.get("adaptation_mode", "standard")
+    if inherited_mode != "standard" and inherited_mode != adaptation_mode:
+        raise ValueError("已上线的 C 实验模型必须继续使用同一种训练方法")
     if (model.meta["task"] != config["task"] or model.meta["paths"] != train["paths"] or model.meta["classes"] != classes
             or (resume and model.meta.get("profile") != config["profile"])):
         raise ValueError("checkpoint task, profile, feature schema or classes do not match")
@@ -203,6 +238,12 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
     if cnn_initialization == "fresh" and blend != 1:
         raise ValueError("C 单层 CNN 首次初始化必须只用合法训练池归一化")
     normalization_update = model.adapt_normalization(train["x"], train["y"], blend)
+    if adaptation_mode != "standard" and model.meta["format"] != "contest.cpu-mlp.v1":
+        raise ValueError("C 训练方法实验仅适用于原始父 MLP")
+    model.meta["adaptation_mode"] = adaptation_mode  # 作为检查点血缘记录，不改变逐行预测接口。
+    reference_params = ({name: value.copy() for name, value in model.params.items()}
+                        if adaptation_mode != "standard" else None)
+    sample_weights, trajectory_pairs = c_adaptation_inputs(train["ids"], adaptation_mode)
     fresh_initialized = defer_single_init  # 父检查点转换时随机建网；CNN 父模型随后直接继承权重。
     if defer_single_init:
         model.enable_cnn("single", sequence_length, single_architecture)
@@ -217,7 +258,9 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
     records = []
     for _ in range(count):
         loss = model.fit(train["x"], train["y"], 1, parent_model=parent_model,
-                         windows=train_windows)[0]
+                         windows=train_windows, adaptation_mode=adaptation_mode,
+                         sample_weights=sample_weights, trajectory_pairs=trajectory_pairs,
+                         reference_params=reference_params)[0]
         records.append({"epoch": model.meta["epochs"], "step": model.meta["steps"], "loss": loss,
                         "validation": metrics(model, validation)})
     duration = time.monotonic() - started
@@ -262,6 +305,11 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
                       "cnn_initialization": cnn_initialization,
                       "input_preprocessing": input_preprocessing,
                       "fpt_label_mode": fpt_label_mode,
+                      "adaptation_mode": adaptation_mode,
+                      "adaptation_device_count": (None if sample_weights is None else
+                                                  len(set(":".join(_ENGINE_CYCLE_ID.fullmatch(identity).groups()[:2])
+                                                          for identity in train["ids"]))),
+                      "adaptation_trajectory_pairs": (0 if trajectory_pairs is None else len(trajectory_pairs)),
                       "parent_weights_reused": not fresh_initialized,
                       "degradation_features": model.meta.get("degradation_features"),
                       "learning_rate": model.meta["learning_rate"], "batch_size": model.meta["batch_size"],
@@ -320,6 +368,8 @@ def main():
                         help="C 单层 CNN 对照：原始输入、18 点因果平滑、训练池传感器筛选或组合")
     parser.add_argument("--fpt-label-mode", choices=("none", "plateau"), default="none",
                         help="仅 C 单层 CNN：用训练池完整轨迹的退化起点重构健康期 RUL 标签")
+    parser.add_argument("--adaptation-mode", choices=ADAPTATION_MODES, default="standard",
+                        help="仅 C 原始 MLP：末层、设备等权、轨迹差或高寿命低估纠偏")
     parser.add_argument("--degradation-features", action="store_true",
                         help="仅 C：在时间分支上迁移短窗口变化统计")
     parser.add_argument("--seed", type=int)
@@ -338,7 +388,8 @@ def main():
         sequence_length=args.sequence_length, degradation_features=args.degradation_features,
         cnn_mode=args.cnn_mode, cnn_initialization=args.cnn_initialization,
         single_architecture=args.single_architecture,
-        input_preprocessing=args.input_preprocessing, fpt_label_mode=args.fpt_label_mode)
+        input_preprocessing=args.input_preprocessing, fpt_label_mode=args.fpt_label_mode,
+        adaptation_mode=args.adaptation_mode)
     print(json.dumps(report, ensure_ascii=False, allow_nan=False))
 
 

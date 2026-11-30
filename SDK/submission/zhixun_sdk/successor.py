@@ -62,14 +62,18 @@ def settle_round(rnd, state: dict, work_dir: Path, decision: RoundDecision,
     elif os.environ.get("SWANLAB_API_KEY") and tracking_receipt.get("mode") == "offline":
         print(f"第 {rnd.round_index} 轮 SwanLab 在线同步未成功，已保存离线记录", file=sys.stderr)
     save_state(rnd, state, work_dir)
-    finish_round(rnd, decision.selected_artifact_id, decision.plan, decision.reason, history)
+    finish_round(rnd, decision.selected_artifact_id, decision.plan, decision.reason,
+                 history, (round_evidence or {}).get("device_id_visibility"))
 
 
 def finish_round(rnd, selected_artifact_id: str, plan: dict | None,
-                 reason: str, history: list[dict]) -> None:
-    """向 SDK 提交最终选择，仅引用本轮真实取得的模型调用和历史 ID。"""
+                 reason: str, history: list[dict],
+                 device_id_visibility: dict | None = None) -> None:
+    """向 SDK 提交最终选择，并在 B 的报告配置中附上公开设备编号统计。"""
     configuration = ({key: value for key, value in plan.items() if key != "reason"}
                      if plan else {"action": "NoTrain", "version": PLAN_VERSION})
+    if device_id_visibility is not None:
+        configuration["device_id_visibility"] = device_id_visibility
     rnd.finish(selected_artifact_id=selected_artifact_id,
                hypothesis="依据本轮可见数据判断是否续训工业模型",
                change_summary="按本轮方案决定是否训练；候选的初始化方式和门控结果见实验记录",
